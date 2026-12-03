@@ -8,6 +8,7 @@ run the same C++ (runMagic), one reading files, the other taking arrays.
 """
 import os
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,10 +21,10 @@ import specmagic
 
 REPO = Path(__file__).resolve().parents[1]
 MAGIC = REPO / "build" / "magic"
-OUTPUTS = ("GHI", "DNI", "CAL", "CSR")
+OUTPUTS = ("GHI", "DNI", "CAL", "CSR", "CSR_DNI")
 
 # A small output grid over Europe, so that a run takes seconds
-GRID = {27: 31, 28: 41, 29: 50.0, 30: 5.0, 31: 0.2}     # latdim, londim, latbegin, lonbegin, dxy
+GRID = {28: 31, 29: 41, 30: 50.0, 31: 5.0, 32: 0.2}     # latdim, londim, latbegin, lonbegin, dxy
 START = np.datetime64("2026-06-21T12:00")
 RESOLUTION = 2000
 PIXELS = 5568
@@ -337,3 +338,99 @@ def test_modis_is_the_fallback_under_the_albedo_input(case, modis):
 def test_cli_and_python_agree_with_modis_under_the_albedo_input(case, modis):
     assert_same(case, albedo_inputs(case), {"albedo": case.files["albedo"]},
                 albedo_fallback="MODIS-LANDMAP")
+
+
+## ------ Pixels without image data ------
+
+def test_pixels_without_image_data_are_fill(case):
+    # An image without any data: no cloud information anywhere, but a clear sky
+    blank = case.image.astype(np.float32).copy(data=np.full(case.image.shape, np.nan, np.float32))
+    out = specmagic.run(blank, home=case.home)
+    day = out.CSR.values > 0
+    assert day.mean() > 0.5
+    for name in ("GHI", "DNI", "CAL"):
+        assert (out[name].values[day] == -1).all(), name
+    assert (out.CSR_DNI.values[day] > 0).all()
+
+
+def test_clear_sky_dni_bounds_the_dni(without_inputs):
+    day = without_inputs.CSR.values > 0
+    assert (without_inputs.CSR_DNI.values[day] >= without_inputs.DNI.values[day] - 1).mean() > 0.99
+
+
+## ------ The parallax correction ------
+
+PARALLAX = REPO / "py_utils" / "parallax.py"
+
+
+def run_cli_parallax(case, height, mode="both"):
+    """The CLI's outputs after py_utils/parallax.py, and their global attributes."""
+    run_cli(case, {})
+    image_path = (case.home / "image_list.txt").read_text().split()[0]
+    subprocess.run([sys.executable, str(PARALLAX), str(case.home / "out"), image_path, str(height), mode, str(case.home)],
+                   env={**os.environ, "SATELLITE": "mtg"}, check=True, stdout=subprocess.DEVNULL)
+    stamp = str(START).replace("-", "").replace("T", "").replace(":", "")
+    out = {}
+    for name in OUTPUTS:
+        with xr.open_dataset(case.home / "out" / name / f"{name}{stamp}.nc", mask_and_scale=False) as ds:
+            out[name] = ds[name].values[0]
+            attrs = dict(ds.attrs)
+    return out, attrs
+
+
+@pytest.fixture(scope="module")
+def cloud_top_height(case):
+    """8 km on the clouds of the image, as seen; NaN elsewhere, on the output grid."""
+    lat, lon = specmagic.output_grid(case.home, "mtg")
+    rng = np.random.default_rng(2)
+    values = np.where(rng.uniform(size=(len(lat), len(lon))) > 0.3, 8000.0, np.nan).astype(np.float32)
+    return xr.DataArray(values, dims=("lat", "lon"), coords={"lat": lat, "lon": lon}, name="cloud_top_height",
+                        attrs={"provenance": "test cth"})
+
+
+@pytest.mark.parametrize("mode", ["both", "satellite", "sun"])
+def test_cli_and_python_agree_on_the_parallax_correction(case, cloud_top_height, without_inputs, mode):
+    path = specmagic.write_inputs(case.home / "inputs", cloud_top_height=cloud_top_height)["cloud_top_height"]
+    cli, cli_attrs = run_cli_parallax(case, path, mode)
+    py = specmagic.run(case.image, home=case.home, cloud_top_height=cloud_top_height, parallax_correction=mode)
+    assert_outputs_equal(py, cli)
+    assert py.attrs == cli_attrs
+    assert py.attrs["cloud_top_height_source"] == "test cth"
+    # The satellite moves an 8 km cloud by most of a pixel of this coarse grid; the sun at
+    # midsummer noon by less than half a pixel, which leaves the output as it was
+    if mode != "sun":
+        assert not np.array_equal(py.GHI.values, without_inputs.GHI.values)
+    np.testing.assert_array_equal(py.CSR.values, without_inputs.CSR.values)
+
+
+def test_cli_and_python_agree_with_a_fixed_height(case):
+    cli, cli_attrs = run_cli_parallax(case, 6000)
+    py = specmagic.run(case.image, home=case.home, cloud_top_height=6000.0)
+    assert_outputs_equal(py, cli)
+    assert py.attrs == cli_attrs
+    assert cli_attrs["cloud_top_height_source"] == "fixed height of 6000 m"
+
+
+def test_parallax_in_a_series_is_each_image_in_turn(case, cloud_top_height):
+    times = np.array(["2026-06-21T12:00", "2026-06-21T15:00"], dtype="datetime64[ns]")
+    series = xr.concat([case.image.assign_coords(start_time=t) for t in times], dim="start_time")
+    out = specmagic.run(series, home=case.home, cloud_top_height=cloud_top_height)
+    for i in range(len(times)):
+        one = specmagic.run(series.isel(start_time=i), home=case.home, cloud_top_height=cloud_top_height)
+        assert_outputs_equal(out.isel(time=i), one)
+        assert out.sun_parallax.values[i] == one.attrs["sun_parallax"]
+
+
+def test_an_unusable_cloud_top_height_leaves_the_output_uncorrected(case, without_inputs):
+    off_grid = xr.DataArray(np.ones((3, 3)), dims=("a", "b"), name="cth")
+    with pytest.warns(UserWarning, match="no parallax correction"):
+        out = specmagic.run(case.image, home=case.home, cloud_top_height=off_grid)
+    assert_outputs_equal(out, without_inputs)
+    assert "cloud_top_height" in out.attrs["input_problems"]
+    with pytest.raises(RuntimeError, match="cloud_top_height"):
+        specmagic.run(case.image, home=case.home, cloud_top_height=off_grid, strict=True)
+
+
+def test_parallax_correction_must_be_known(case):
+    with pytest.raises(ValueError, match="parallax_correction"):
+        specmagic.run(case.image, home=case.home, cloud_top_height=5000.0, parallax_correction="moon")

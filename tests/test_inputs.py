@@ -46,7 +46,7 @@ def test_window():
 def test_daily_never_later():
     days = np.arange(np.datetime64("2026-08-20"), np.datetime64("2026-08-25")).astype("datetime64[ns]")
     da = xr.DataArray(np.zeros((5, 2, 2)), dims=("time", "y", "x"), coords={"time": days})
-    labels = [label for _, label, _ in candidates(da, np.datetime64("2026-08-23T13:40", "s"), daily=True)]
+    labels = [label for _, label, _ in candidates(da, np.datetime64("2026-08-23T13:40", "s"), window="daily")]
     assert labels == [f"day 2026-08-{d}" for d in (23, 22, 21, 20)]
 
 
@@ -55,7 +55,7 @@ def test_newest_run_for_the_nearest_valid_time():
     steps = np.arange(4).astype("timedelta64[h]").astype("timedelta64[ns]")
     da = xr.DataArray(np.zeros((2, 4, 2, 2)), dims=("forecast_reference_time", "step", "y", "x"),
                       coords={"forecast_reference_time": runs, "step": steps})
-    _, label, _ = next(candidates(da, np.datetime64("2026-08-23T12:10", "s"), daily=False))
+    _, label, _ = next(candidates(da, np.datetime64("2026-08-23T12:10", "s"), window="hourly"))
     assert label == "run 2026-08-23T11:00 +1 h, valid 2026-08-23T12:00"
 
 
@@ -64,7 +64,7 @@ def test_forecast_along_the_time_axis():
     da = xr.DataArray(np.zeros((1, 2, 2)), dims=("valid_time", "y", "x"),
                       coords={"valid_time": times, "forecast_reference_time": ("valid_time", times - HOUR),
                               "forecast_period": ("valid_time", [HOUR])})
-    _, label, _ = next(candidates(da, np.datetime64("2026-08-23T12:00", "s"), daily=False))
+    _, label, _ = next(candidates(da, np.datetime64("2026-08-23T12:00", "s"), window="hourly"))
     assert label == "run 2026-08-23T11:00 +1 h, valid 2026-08-23T12:00"
 
 

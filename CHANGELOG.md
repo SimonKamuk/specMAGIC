@@ -14,7 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The MODIS albedo can now be the fallback under an albedo input: with `--albedo-fallback MODIS-LANDMAP` and `--albedo-file` (or `albedo_fallback="MODIS-LANDMAP"` and `albedo_vis`/`albedo_nir` in Python), a pixel uses the albedo input, then the MODIS albedo, then the land-use albedo. Before, the two could not be combined. [!37](https://github.com/dmidk/specMAGIC/pull/37) @SimonKamuk
 - Added series of images to the Python package: `specmagic.run` takes an image with one more (time) dimension, runs each image as if alone, and returns the output with a `time` dimension. What the images share is done once: the lookup tables and climatologies are read once per month, the output grid is located in each input's grid once, and a slice of an input is regridded once for all images that use it. [!37](https://github.com/dmidk/specMAGIC/pull/37) @SimonKamuk
 
+- Added a parallax correction from a cloud top height: each cloud is moved back above where it is, as seen from the satellite, and the direct beam to where its shadow falls, on a spherical Earth, after magic and on the output grid. The height is a field (on any grid, with or without time) or one fixed height: `cloud_top_height` and `parallax_correction` in `specmagic.run`, `specmagic.correct_satellite_parallax` and `specmagic.correct_sun_parallax`, and `--cloud-top-height` and `--parallax-correction` in `scripts/mtg.sh` (`py_utils/parallax.py`). See `docs/physics.md`. @SimonKamuk
+- Added the clear-sky DNI, `CSR_DNI`, to the outputs (`out/CSR_DNI` from the CLI). @SimonKamuk
+- `specmagic` recognises a projected input whose grid is a pyresample area in its `area` attribute, as satpy gives it. @SimonKamuk
+
 ### Changed
+- Day pixels without image data (outside a cropped image, or NaN in it) now have GHI, DNI and CAL -1, the fill value. Before, magic read the fill value as a count, which gave a clear sky brighter than the clear-sky irradiance. @SimonKamuk
+- `magic-config.asc` has a new line, `out/CSR_DNI`, after `out/CSR`. The config is read by position, so an older config needs the line added. @SimonKamuk
 - Throw error message rather than silent failure in absorber interpolation. [!9](https://github.com/dmidk/specMAGIC/pull/9) @SimonKamuk
 - Get the climatologies' grid spacing directly from axis rather than assume the cell-centred grid assumption. [!10](https://github.com/dmidk/specMAGIC/pull/10) @SimonKamuk
 - Reworked `geo2MTGImage` function to work for other satellites as well as MTG. [!18](https://github.com/dmidk/specMAGIC/pull/18) @ElloiseFangelLloyd. 

@@ -22,6 +22,10 @@ AEROSOL_FILE="${AEROSOL_FILE:-}"
 OZONE_FILE="${OZONE_FILE:-}"
 WATER_VAPOUR_FILE="${WATER_VAPOUR_FILE:-}"
 ALBEDO_FILE="${ALBEDO_FILE:-}"
+# Parallax correction after magic (see docs/physics.md): a cloud top height in metres, either one
+# fixed height or a NetCDF file on the output grid, and which corrections to make
+CLOUD_TOP_HEIGHT="${CLOUD_TOP_HEIGHT:-}"
+PARALLAX_CORRECTION="${PARALLAX_CORRECTION:-both}"
 EXTENT="40.0 -15.0 65.0 30.0 1.0"
 
 valid_channels=(vis_04 vis_05 vis_06 vis_08 vis_09 nir_13 nir_16 nir_22 ir_38 wv_63 wv_73 ir_87 ir_97 ir_105 ir_123 ir_133)
@@ -44,8 +48,16 @@ usage() {
     echo "                        --albedo-fallback albedo where it has a value. The input files must be on"
     echo "                        the output grid; see"
     echo "                        docs/inputs.md"
+    echo "  --cloud-top-height HEIGHT|FILE"
+    echo "                        Correct the output for parallax with this cloud top height: one fixed"
+    echo "                        height in metres, or a NetCDF file on the output grid with the variable"
+    echo "                        cloud_top_height; see docs/inputs.md"
+    echo "  --parallax-correction MODE"
+    echo "                        Which parallax corrections to make with --cloud-top-height (default:"
+    echo "                        $PARALLAX_CORRECTION). Options: satellite, sun, both"
     echo "  --strict-inputs       Stop if a given input file is not usable, instead of warning and"
-    echo "                        falling back to the climatologies"
+    echo "                        falling back to the climatologies (or, for the cloud top height,"
+    echo "                        leaving the output uncorrected)"
     echo "  --demo                Use demo data (default)"
     echo "  --no-demo             Use user-specified MTG_RAW_DIR instead of demo data"
     echo "  --clean               Delete existing outputs before running"
@@ -108,6 +120,16 @@ while [[ $# -gt 0 ]]; do
 
         --albedo-file)
             ALBEDO_FILE="$2"
+            shift 2
+            ;;
+
+        --cloud-top-height)
+            CLOUD_TOP_HEIGHT="$2"
+            shift 2
+            ;;
+
+        --parallax-correction)
+            PARALLAX_CORRECTION="$2"
             shift 2
             ;;
 
@@ -185,6 +207,16 @@ case "$ALBEDO_FALLBACK" in
         ;;
 esac
 
+case "$PARALLAX_CORRECTION" in
+    satellite|sun|both)
+        ;;
+    *)
+        echo "Error: invalid parallax correction '$PARALLAX_CORRECTION'."
+        echo "Valid options are: satellite, sun, both."
+        exit 1
+        ;;
+esac
+
 # Check for ref time
 # In demo mode, the time is fixed, so the user should not pass a time
 if [[ "$DEMO" -eq 1 ]]; then
@@ -247,7 +279,7 @@ if [[ "$NOCLEAN" != "1" ]]; then
     rm -rf "${OUTPATH:?}"/*
 fi
 
-mkdir -p "$OUTPATH/CAL" "$OUTPATH/DNI" "$OUTPATH/GHI" "$OUTPATH/CSR"
+mkdir -p "$OUTPATH/CAL" "$OUTPATH/DNI" "$OUTPATH/GHI" "$OUTPATH/CSR" "$OUTPATH/CSR_DNI"
 
 ## Cycle number (10-minute resolution)
 # Add +1 to get correct time
@@ -300,6 +332,14 @@ echo "Calling magic..."
 
 ## Run C++ driver
 "$ROOT/build/magic" "$ROOT/" $CHANNEL $TIMER
+
+## Parallax correction of the output, if a cloud top height is given
+if [[ -n "$CLOUD_TOP_HEIGHT" ]]; then
+    echo "Correcting the output for parallax ($PARALLAX_CORRECTION)..."
+    uv run python "$ROOT/py_utils/parallax.py" "$OUTPATH" "$(head -n 1 "$ROOT/image_list.txt")" \
+        "$CLOUD_TOP_HEIGHT" "$PARALLAX_CORRECTION" "$ROOT" \
+        || { echo "Failed to correct the output for parallax!!" >&2; exit 1; }
+fi
 
 
 ## Post-process plots

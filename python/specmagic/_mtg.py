@@ -39,6 +39,11 @@ FCI_CALIBRATION = {
 FULL_DISC_PIXELS = {500: 22272, 1000: 11136, 2000: 5568}
 FILL = -1
 
+# The Earth's shape in magic's geostationary projection (headers/constants.hpp)
+EARTH_POLAR_RADIUS_KM = 6356.5358
+EPSI2 = 0.00676765
+RPE2 = 0.99323235
+
 
 def start_time(image):
     """
@@ -118,6 +123,33 @@ def image_counts(image):
     disc = np.full((pixels, pixels), FILL, dtype=np.int16)
     disc[np.ix_(np.rint(rows).astype(int), np.rint(cols).astype(int))] = counts
     return disc, resolution, when, channel
+
+
+def scan_times(start, lat, lon, info):
+    """
+    When the pixels at lat/lon (degrees) were scanned, as magic reckons it for the sun: the
+    full disc is scanned line by line in full_disk_scan_min from the repeat cycle's start, and
+    a pixel's line comes from its north-south scan angle (Satellite::geo2Image and
+    calcObsTime). info is the satellite's TOML.
+    """
+    nav = info["navigation"]
+    lat_r = np.deg2rad(lat)
+    dlon = np.deg2rad(np.asarray(lon) - nav["subsatellite_longitude_deg"])
+    geocentric = np.arctan(RPE2 * np.tan(lat_r))
+    cos_lat, sin_lat = np.cos(geocentric), np.sin(geocentric)
+    earth_radius = EARTH_POLAR_RADIUS_KM / np.sqrt(1.0 - EPSI2 * cos_lat ** 2)
+    r1 = nav["satellite_radius_km"] - earth_radius * cos_lat * np.cos(dlon)
+    r2 = -earth_radius * cos_lat * np.sin(dlon)
+    r3 = earth_radius * sin_lat
+    beta = np.arcsin(r3 / np.sqrt(r1 ** 2 + r2 ** 2 + r3 ** 2))
+
+    # The fraction of the scan done at the pixel's line: the lines run north to south in the
+    # projection, and the scan starts at the south end if the image is flipped vertically
+    disc = FULL_DISC_PIXELS[2000] * info["grids"]["2000"]["angular_sampling_rad"]
+    from_north = 0.5 - beta / disc
+    fraction = 1.0 - from_north if info["orientation"]["flip_vertical"] else from_north
+    seconds = fraction * nav["full_disk_scan_min"] * 60.0
+    return np.datetime64(start, "ns") + (seconds * 1e9).astype("timedelta64[ns]")
 
 
 def write_image(image, directory):

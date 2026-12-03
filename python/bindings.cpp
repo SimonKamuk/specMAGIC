@@ -133,6 +133,7 @@ py::dict Session::run(const std::string& channel, Counts counts, int resolution,
     out["DNI"] = toNumpy(result.radiation.DNI);
     out["CAL"] = toNumpy(result.radiation.CAL);
     out["CSR"] = toNumpy(result.radiation.CSR);
+    out["CSR_DNI"] = toNumpy(result.radiation.CSR_DNI);
     out["lat"] = toNumpy(geo.lat, geo.nlat);
     out["lon"] = toNumpy(geo.lon, geo.nlon);
     out["attributes"] = attributes;

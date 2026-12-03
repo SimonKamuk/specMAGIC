@@ -1,6 +1,6 @@
 """
-specMAGIC from Python: GHI, DNI, CAL and CSR from a satellite image, with optional input
-fields for its time, all given as xarray DataArrays.
+specMAGIC from Python: GHI, DNI, CAL, CSR and CSR_DNI from a satellite image, with optional
+input fields for its time, all given as xarray DataArrays.
 
     import xarray as xr
     import specmagic
@@ -13,21 +13,27 @@ The input fields can be on their own grids, as from CAMS, DINI or LSA SAF. For e
 slice that suits the image is picked and regridded onto the output grid here, in Python, and
 then passed to the same C++ code that the CLI runs. The image can also be a series, such as a
 day of images, with one more dimension: specmagic.run(images.sel(start_time="2026-07-15"), ...).
+
+With a cloud top height, the output is corrected for parallax: the clouds are moved back above
+where they are, and the direct beam to where their shadows fall (see correct_satellite_parallax
+and correct_sun_parallax).
 """
 import os
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 
-from . import _magic, _mtg
+from . import _magic, _mtg, _parallax
 from ._inputs import KINDS, Regridded, all_land, grid_definition, lsasaf_albedo, output_grid, write_inputs
 from ._inputs import regrid_input as _regrid_input
 
-__all__ = ["run", "regrid_input", "lsasaf_albedo", "write_inputs", "write_image", "output_grid"]
+__all__ = ["run", "regrid_input", "lsasaf_albedo", "write_inputs", "write_image", "output_grid",
+           "correct_satellite_parallax", "correct_sun_parallax"]
 
-OUTPUT_UNITS = {"GHI": "W m-2", "DNI": "W m-2", "CAL": "%", "CSR": "W m-2"}
+OUTPUT_UNITS = {"GHI": "W m-2", "DNI": "W m-2", "CAL": "%", "CSR": "W m-2", "CSR_DNI": "W m-2"}
 FILL = -1
 
 # The module that brings an image of each satellite to the counts magic reads. Another
@@ -57,7 +63,7 @@ def regrid_input(da, kind, image_time, grid=None, satellite="mtg", home=None):
     ----------
     da : xarray.DataArray
         The input field, as described for the inputs of ``run``.
-    kind : {"aerosol", "ozone", "water_vapour", "albedo_vis", "albedo_nir", "land"}
+    kind : {"aerosol", "ozone", "water_vapour", "albedo_vis", "albedo_nir", "land", "cloud_top_height"}
         Which input it is.
     image_time : str, datetime or numpy.datetime64
         When the image was taken.
@@ -118,7 +124,8 @@ def write_image(image, directory, satellite="mtg"):
 
 
 def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, albedo_nir=None, land=None,
-        albedo_fallback="LANDMAP", strict=False, grid=None, satellite="mtg", home=None):
+        cloud_top_height=None, parallax_correction="both", albedo_fallback="LANDMAP", strict=False, grid=None,
+        satellite="mtg", home=None):
     """
     Run specMAGIC on a satellite image, or on a series of images.
 
@@ -147,7 +154,11 @@ def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, 
           - ``resolution``: in metres, e.g. 2000. MTG has 500, 1000 and 2000.
           - ``calibration``: ``"counts"`` (the default) or ``"reflectance"``.
           - ``start_time``: only used if there is no time coordinate.
-        - values: counts or reflectance, see below. NaN marks pixels without data.
+          - ``orbital_parameters`` (optional): the satellite's position, as satpy gives it (a
+            dict, or the JSON string satpy's CF writer makes of it), for the parallax
+            correction. Without it, the nominal position is used.
+        - values: counts or reflectance, see below. NaN marks pixels without data, which
+          have no GHI, DNI or CAL in the output.
 
         magic computes the cloud index from the raw FCI counts, so the image must give them,
         in one of two ways:
@@ -214,6 +225,30 @@ def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, 
         sea), on land it is a fallback to the MODIS or land-use albedo, counted in
         ``albedo_usage`` and warned about above 1%. Without a mask, every pixel counts as
         land, so the sea counts as fallback.
+    cloud_top_height : xarray.DataArray or float, optional
+        The height of the cloud top in metres above the ground, for the parallax correction
+        (see ``parallax_correction``). Either one fixed height for every cloud, e.g. when the
+        source of the heights has failed, or a field:
+
+        - dims: a grid and an optional time; see *Input grids* and *Input times* below. With
+          a time, the nearest time to the image is used, however far.
+        - attrs: ``units`` must be ``"m"`` or ``"km"``.
+        - values: the height of the cloud vertically above each position. NaN, or 0 or less,
+          means no cloud. Heights retrieved where the satellite sees the cloud (as most
+          satellite products give them) must first be moved; see docs/inputs.md.
+
+        The field is regridded by the nearest pixel.
+    parallax_correction : {"both", "satellite", "sun"}, default "both"
+        Which corrections to make when ``cloud_top_height`` is given (see
+        ``correct_satellite_parallax`` and ``correct_sun_parallax``):
+
+        - ``"satellite"``: each cloud is moved back above where it is, as seen from the
+          satellite. GHI, DNI and CAL change.
+        - ``"sun"``: the direct beam is moved to where each cloud's shadow falls. GHI and DNI
+          change.
+        - ``"both"``: the satellite correction, then the sun correction.
+
+        Without ``cloud_top_height``, it is ignored.
     albedo_fallback : {"LANDMAP", "MODIS-LANDMAP"}, default "LANDMAP"
         The albedo where there is no albedo input, which is every pixel if none is given:
 
@@ -247,27 +282,34 @@ def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, 
           - ``DNI``: direct normal irradiance in W m-2.
           - ``CAL``: effective cloud albedo in %, from 0 to 100.
           - ``CSR``: clear-sky GHI in W m-2.
+          - ``CSR_DNI``: clear-sky DNI in W m-2.
 
           All are 0 at night. Pixels that cannot be computed (sun close to the horizon, or
-          too far from the point below the satellite) have GHI -1 and the others 0.
+          too far from the point below the satellite) have GHI -1 and the others 0. Day
+          pixels without image data have GHI, DNI and CAL -1 (the fill value); CSR and
+          CSR_DNI need no image, so they have values.
         - coords: ``lat`` and ``lon`` in degrees, and ``time``, when the image was taken.
         - attrs (only when inputs are given): for each input, ``*_source`` says where it came
           from and which time was used, and ``*_usage`` how many of the day pixels used it.
-          ``input_problems`` lists any problems. For a series, ``*_usage`` counts the day
-          pixels of all images together, and ``*_source`` and ``input_problems`` become
-          coordinates along ``time``, one value per image.
+          ``input_problems`` lists any problems. With a cloud top height,
+          ``cloud_top_height_source`` says where it came from, and ``satellite_parallax`` and
+          ``sun_parallax`` what the corrections did. For a series, ``*_usage`` counts the day
+          pixels of all images together, and the other attributes become coordinates along
+          ``time``, one value per image.
 
     Raises
     ------
     ValueError
         If the image cannot be used (wrong dims, attributes or calibration, or two images
         of a series with the same time), if only one of ``albedo_vis`` and ``albedo_nir``
-        is given, or if ``albedo_fallback`` is unknown.
+        is given, or if ``albedo_fallback`` or ``parallax_correction`` is unknown.
     NotImplementedError
         If the satellite is not supported.
     RuntimeError
-        If ``strict`` is True and an input cannot be used, or if magic fails, e.g. on a
-        climatology value outside its lookup table. In a series, this stops the whole series.
+        If ``strict`` is True and an input (the cloud top height too) cannot be used, or if
+        magic fails, e.g. on a climatology value outside its lookup table. In a series, this
+        stops the whole series. Without ``strict``, an unusable cloud top height leaves the
+        image uncorrected, which ``input_problems`` records.
 
     Notes
     -----
@@ -307,6 +349,11 @@ def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, 
     Otherwise it says "memory". CAMS-style ``forecast_reference_time`` and
     ``forecast_period`` coords along the time dimension add the run and step.
 
+    **Parallax.** With a cloud top height, each image's output is corrected after the run,
+    on the output grid. The satellite's position is that of the image's
+    ``orbital_parameters``, or else the nominal one. The geometry, and what is assumed, are
+    described in docs/physics.md.
+
     **Series.** The images of a series are run one by one, each as if run alone. Work
     they share is done only once: the tables are read once per month, each source's grid
     is matched to the output grid once, and a regridded time slice is kept for as long as
@@ -336,6 +383,12 @@ def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, 
         raise ValueError("albedo_vis and albedo_nir must be given together")
     if "land" in given and "albedo_vis" not in given:
         raise ValueError("land is the land mask of the albedo input, so it needs albedo_vis and albedo_nir")
+    if parallax_correction not in _parallax.MODES:
+        raise ValueError(f"parallax_correction is {parallax_correction!r}; expected one of {_parallax.MODES}")
+    corrections = None
+    if cloud_top_height is not None:
+        corrections = Corrections(cloud_top_height, parallax_correction, image.attrs.get("orbital_parameters"),
+                                  satellite, home, strict)
 
     # What is the same for several images of a series is done once: the tables are read once
     # per month, and the inputs regridded once per slice of their source
@@ -352,7 +405,10 @@ def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, 
                              "as a coordinate start_time or time along the series dimension")
         done.add(when)
         regridded.next_image()
-        return run_image(session, counts, resolution, when, channel, given, lat, lon, strict, regridded)
+        out, usage = run_image(session, counts, resolution, when, channel, given, lat, lon, strict, regridded)
+        if corrections is not None:
+            out = corrections.apply(out, regridded)
+        return out, usage
 
     if not series:
         return run_one(image)[0]
@@ -386,6 +442,159 @@ def run_image(session, counts, resolution, when, channel, given, lat, lon, stric
     for name in OUTPUT_UNITS:
         out[name].encoding["_FillValue"] = FILL
     return out, dict(raw["usage"])
+
+
+class Corrections:
+    """The parallax corrections of the images of a run, with what they share."""
+
+    def __init__(self, cloud_top_height, mode, orbital_parameters, satellite, home, strict):
+        self.cloud_top_height, self.mode, self.strict = cloud_top_height, mode, strict
+        self.satellite, self.home = satellite, home
+        self.info = _parallax.satellite_info(home, satellite)
+        self.position, self.position_source = _parallax.satellite_position(orbital_parameters, self.info)
+
+    def apply(self, out, regridded):
+        """One image's output corrected, or as it is with the problem recorded if the heights cannot be used."""
+        try:
+            heights, provenance = heights_for(out, self.cloud_top_height, regridded)
+        except ValueError as e:
+            message = f"cloud_top_height: {e}; no parallax correction"
+            if self.strict:
+                raise RuntimeError(message) from e
+            warnings.warn(message)
+            problems = out.attrs.get("input_problems")
+            out.attrs["input_problems"] = f"{problems}; {message}" if problems else message
+            return out
+
+        attrs = {"cloud_top_height_source": provenance}
+        if self.mode in ("satellite", "both"):
+            fields, more = _parallax.satellite_correction(out, heights, self.position, self.position_source)
+            out = fields.put(out, {**attrs, **more})
+        if self.mode in ("sun", "both"):
+            fields, more = _parallax.sun_correction(out, heights, scan_times(out, self.info, self.satellite))
+            out = fields.put(out, {**attrs, **more})
+        for name in OUTPUT_UNITS:
+            out[name].encoding["_FillValue"] = FILL
+        return out
+
+
+def heights_for(output, cloud_top_height, regridded=None):
+    """The cloud top height for one image's output: a number, or an array on its grid; and its provenance."""
+    if np.ndim(cloud_top_height) == 0 and not isinstance(cloud_top_height, xr.DataArray):
+        height = float(cloud_top_height)
+        if not np.isfinite(height):
+            raise ValueError(f"the fixed height is {height}")
+        return height, f"fixed height of {height:g} m"
+    when = np.datetime64(pd.Timestamp(output.time.values).to_datetime64(), "s")
+    field = _regrid_input(cloud_top_height, "cloud_top_height", when, output.lat.values, output.lon.values,
+                          regridded)
+    return field.values, field.attrs["provenance"]
+
+
+def scan_times(output, info, satellite):
+    """When the pixels of the output grid (by flat index) were scanned."""
+    lat2d, lon2d = np.meshgrid(output.lat.values, output.lon.values, indexing="ij")
+    reader = satellite_image(satellite)
+
+    def times(flat):
+        return reader.scan_times(output.time.values, lat2d.ravel()[flat], lon2d.ravel()[flat], info)
+    return times
+
+
+def one_image(output):
+    if "time" in output.dims:
+        raise ValueError("the output has a time dimension; correct the images of a series one by one, "
+                         "e.g. output.isel(time=i)")
+    return output
+
+
+def correct_satellite_parallax(output, cloud_top_height, satellite_position=None, satellite="mtg", home=None):
+    """
+    Move each cloud in specMAGIC's output back above where it is, as seen from the satellite.
+
+    ``run`` does this with ``cloud_top_height`` and ``parallax_correction="satellite"`` or
+    ``"both"``. Call it yourself to correct an output you already have.
+
+    A cloud at height h above a pixel T is seen in the image where the line from the
+    satellite through the cloud reaches the ground, A(T), about 2 h further from the
+    satellite over Denmark. T takes CAL from A(T), and GHI and DNI as clear-sky indices:
+    ``GHI(T) = CSR(T) * GHI(A) / CSR(A)`` and ``DNI(T) = CSR_DNI(T) * DNI(A) / CSR_DNI(A)``.
+    Ground that a higher cloud hides from the satellite takes the nearest visible cloud within
+    50 km if the cloud top height field has a cloud there, and is clear sky otherwise (and
+    always with a fixed height). Heights are only used where magic sees a cloud where the
+    cloud is seen (CAL of 4% or more), and a cloud without a height takes the nearest one
+    within 50 km. See docs/physics.md.
+
+    Parameters
+    ----------
+    output : xarray.Dataset
+        The output of ``run`` (or of the CLI) for one image, with ``GHI``, ``DNI``, ``CAL``,
+        ``CSR`` and ``CSR_DNI``, and the coords ``lat``, ``lon`` and ``time``.
+    cloud_top_height : xarray.DataArray or float
+        As for ``run``.
+    satellite_position : dict, str or tuple of float, optional
+        The satellite's position: satpy's ``orbital_parameters`` (a dict, or its JSON
+        string), or ``(longitude, latitude, altitude above the ground in m)``. By default,
+        the nominal position of the satellite.
+    satellite, home
+        As for ``run``.
+
+    Returns
+    -------
+    xarray.Dataset
+        The output with GHI, DNI and CAL corrected, and the attributes
+        ``cloud_top_height_source`` and ``satellite_parallax``.
+    """
+    output = one_image(output)
+    home = Path(home) if home else default_home()
+    info = _parallax.satellite_info(home, satellite)
+    if isinstance(satellite_position, (tuple, list)):
+        position, source = tuple(float(v) for v in satellite_position), "given"
+    else:
+        position, source = _parallax.satellite_position(satellite_position, info)
+    heights, provenance = heights_for(output, cloud_top_height)
+    fields, attrs = _parallax.satellite_correction(output, heights, position, source)
+    return fields.put(output, {"cloud_top_height_source": provenance, **attrs})
+
+
+def correct_sun_parallax(output, cloud_top_height, satellite="mtg", home=None):
+    """
+    Move the direct beam in specMAGIC's output to where the clouds' shadows fall.
+
+    ``run`` does this with ``cloud_top_height`` and ``parallax_correction="sun"`` or
+    ``"both"``, after the satellite correction. Call it yourself to correct an output you
+    already have; for both corrections, call ``correct_satellite_parallax`` first.
+
+    The shadow of a cloud at height h above a pixel C falls where the sun ray through the
+    cloud reaches the ground, S(C), on a spherical Earth: h tan(zenith angle) away for a low
+    cloud. The beam's clear-sky index DNI / CSR_DNI moves from C to S(C) (the darkest, where
+    shadows overlap), and the ground under the sunward edge of a cloud gets the clear-sky
+    beam. ``DNI' = CSR_DNI * index``, and ``GHI' = GHI - DNI cos(zenith) + DNI' cos(zenith)``:
+    the diffuse part of GHI stays with the cloud overhead. CAL and CSR do not change. Heights
+    are used as for ``correct_satellite_parallax``, where the clouds are in the output. See
+    docs/physics.md.
+
+    Parameters
+    ----------
+    output : xarray.Dataset
+        As for ``correct_satellite_parallax``.
+    cloud_top_height : xarray.DataArray or float
+        As for ``run``.
+    satellite, home
+        As for ``run``. The satellite's scan gives the time of each pixel, for the sun.
+
+    Returns
+    -------
+    xarray.Dataset
+        The output with GHI and DNI corrected, and the attributes
+        ``cloud_top_height_source`` and ``sun_parallax``.
+    """
+    output = one_image(output)
+    home = Path(home) if home else default_home()
+    info = _parallax.satellite_info(home, satellite)
+    heights, provenance = heights_for(output, cloud_top_height)
+    fields, attrs = _parallax.sun_correction(output, heights, scan_times(output, info, satellite))
+    return fields.put(output, {"cloud_top_height_source": provenance, **attrs})
 
 
 def join_series(runs, albedo_fallback):

@@ -118,6 +118,7 @@ Config loadConfig(const std::string& path_to_config, const std::string& path_to_
   c.out_beam_path  = r.next_value();
   c.out_cal_path   = r.next_value();
   c.out_clear_path  = r.next_value();
+  c.out_clear_dni_path = r.next_value();
 
   c.gr_alb_file = r.next_value();
 

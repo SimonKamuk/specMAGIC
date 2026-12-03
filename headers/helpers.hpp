@@ -38,7 +38,7 @@ struct Config {
     std::string aeroclim, hclim, o3clim;
     std::string landuse_image, clut_spec, clut_spec_h2o, clut_spec_o3;
     std::string lambda_cor, cloud_list;
-    std::string out_global_path, out_beam_path, out_cal_path, out_clear_path;
+    std::string out_global_path, out_beam_path, out_cal_path, out_clear_path, out_clear_dni_path;
     std::string gr_alb_file;
     std::string modis_brdf_dir;
     std::string path;

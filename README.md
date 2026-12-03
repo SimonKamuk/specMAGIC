@@ -44,7 +44,7 @@ Currently, only Meteosat Third Generation (MTG) is supported, but support for ot
 
 ## Using specMAGIC from Python
 
-The Python package `specmagic` is the easiest way to use specMAGIC. It takes the satellite image, and optionally input fields for its time, as xarray DataArrays from anything xarray can open (a satpy Scene, zarr archives, NetCDF files), and returns GHI, DNI, CAL (cloud index) and CSR (clear-sky radiance) as an xarray Dataset. It runs the same C++ code as the command line, in memory: nothing is written to disk.
+The Python package `specmagic` is the easiest way to use specMAGIC. It takes the satellite image, and optionally input fields for its time, as xarray DataArrays from anything xarray can open (a satpy Scene, zarr archives, NetCDF files), and returns GHI, DNI, CAL (cloud index), CSR (clear-sky radiance) and CSR_DNI (clear-sky DNI) as an xarray Dataset. It runs the same C++ code as the command line, in memory: nothing is written to disk.
 
 ### One image
 
@@ -99,9 +99,20 @@ Each image is run as if alone, and the output has a `time` dimension. What the i
 
 See [the input documentation](docs/inputs.md#from-python) for the image formats, the input fields, how they are picked and regridded, and the output attributes.
 
+### Parallax correction
+
+A cloud is high above the ground, so the satellite sees it displaced (about 20 km north for a cloud at 10 km over Denmark), and its shadow falls beside it. With a cloud top height, the output is corrected for both: each cloud is moved back above where it is, and the direct beam to where its shadow falls.
+
+```python
+out = specmagic.run(image, cloud_top_height=cth)        # heights in m above where the clouds are
+out = specmagic.run(image, cloud_top_height=5000.0)     # one fixed height, e.g. when the heights are missing
+```
+
+`parallax_correction` chooses `"satellite"`, `"sun"` or `"both"` (the default). See [the cloud top height input](docs/inputs.md#cloud-top-height) and [the physics of the correction](docs/physics.md#parallax-correction).
+
 ## Using specMAGIC from the command line
 
-The driver script `scripts/mtg.sh` pre-processes MTG level 1c files, builds and runs the specMAGIC program on them, and plots the result. It writes GHI, DNI, CAL and CSR as NetCDF files under `out/`.
+The driver script `scripts/mtg.sh` pre-processes MTG level 1c files, builds and runs the specMAGIC program on them, and plots the result. It writes GHI, DNI, CAL, CSR and CSR_DNI as NetCDF files under `out/`.
 
 ### To run the code in demo mode
 
@@ -192,6 +203,14 @@ From the command line, each input is a NetCDF file already on the output grid; t
 ```
 
 A given input that cannot be used falls back to the climatology with a warning, or stops the run with `--strict-inputs`. See [the input documentation](docs/inputs.md#from-the-cli) for the file format.
+
+### Parallax correction
+
+With a cloud top height, a fixed one in metres or a NetCDF file on the output grid, the output is corrected for parallax after magic has run (see [the cloud top height input](docs/inputs.md#cloud-top-height)):
+
+```
+./scripts/mtg.sh --demo --cloud-top-height 5000 --parallax-correction both
+```
 
 ## Tests
 

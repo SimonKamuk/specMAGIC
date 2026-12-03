@@ -17,23 +17,29 @@ DU_IN_KG_M2 = 2.1415e-5
 KG_M2 = ("kg m**-2", "kg m-2")
 DIMENSIONLESS = ("~", "1", "")
 DOBSON = ("DU", "Dobson", "Dobson units")
+METRES = ("m", "metre", "metres", "meter", "meters")
+KILOMETRES = ("km", "kilometre", "kilometres", "kilometer", "kilometers")
 
 # How far a source time may lie from the image time. The nearest available time wins, and a
 # later one is only used if it is already in the source. Albedo is daily, so it is the
-# image's own day or one before it.
+# image's own day or one before it. The cloud top height takes the nearest time, however far.
 HOURLY_MAX_BEFORE = np.timedelta64(3, "h")
 HOURLY_MAX_AFTER = np.timedelta64(30, "m")
 DAILY_MAX_BEFORE = np.timedelta64(10, "D")
+ANY_TIME = np.timedelta64(100 * 365, "D")
 
-# What each kind of input is called in magic (and in the CLI's files), whether it is daily,
-# and how it is regridded: albedo and land by the nearest pixel, the atmosphere bilinearly
+# What each kind of input is called in magic (and in the CLI's files), which times of it suit
+# an image (see candidates), and how it is regridded: albedo, land and cloud top height by the
+# nearest pixel, the atmosphere bilinearly. The cloud top height is not passed to magic; it is
+# used after the run, by the parallax correction.
 KINDS = {
-    "aerosol": {"name": "aod", "daily": False, "method": "bilinear"},
-    "ozone": {"name": "o3", "daily": False, "method": "bilinear"},
-    "water_vapour": {"name": "h2o", "daily": False, "method": "bilinear"},
-    "albedo_vis": {"name": "albedo_vis", "daily": True, "method": "nearest"},
-    "albedo_nir": {"name": "albedo_nir", "daily": True, "method": "nearest"},
-    "land": {"name": "albedo_land", "daily": True, "method": "nearest"},
+    "aerosol": {"name": "aod", "window": "hourly", "method": "bilinear"},
+    "ozone": {"name": "o3", "window": "hourly", "method": "bilinear"},
+    "water_vapour": {"name": "h2o", "window": "hourly", "method": "bilinear"},
+    "albedo_vis": {"name": "albedo_vis", "window": "daily", "method": "nearest"},
+    "albedo_nir": {"name": "albedo_nir", "window": "daily", "method": "nearest"},
+    "land": {"name": "albedo_land", "window": "daily", "method": "nearest"},
+    "cloud_top_height": {"name": "cloud_top_height", "window": "nearest", "method": "nearest"},
 }
 
 
@@ -98,15 +104,19 @@ def forecast(run, step):
     return f"run {stamp(run)} +{int(step / np.timedelta64(1, 'h'))} h"
 
 
-def candidates(da, target, daily):
+def candidates(da, target, window):
     """
     The 2-D slices of da that suit an image at target, best first, each with a description of
     its time and the time itself. Without a time dimension, da itself is the only one, with no
-    time (None).
+    time (None). window is "hourly" (3 hours before to 30 minutes after), "daily" (the day or
+    up to 10 days before) or "nearest" (any time).
     """
+    daily = window == "daily"
     if daily:
         target = target.astype("datetime64[D]").astype("datetime64[s]")
         max_before, max_after = DAILY_MAX_BEFORE, np.timedelta64(0, "s")
+    elif window == "nearest":
+        max_before, max_after = ANY_TIME, ANY_TIME
     else:
         max_before, max_after = HOURLY_MAX_BEFORE, HOURLY_MAX_AFTER
 
@@ -186,10 +196,16 @@ def sample(da, iy, ix, method):
 
 
 def grid_mapping(da):
-    """The CRS of a projected da, from its grid mapping, which must be one of its coordinates."""
+    """
+    The CRS of a projected da, from its grid mapping, which must be one of its coordinates, or
+    else from the pyresample area that satpy puts in its attributes.
+    """
     name = da.attrs.get("grid_mapping")
     if name not in da.coords:
         name = next((c for c in da.coords if {"grid_mapping_name", "crs_wkt"} & set(da[c].attrs)), None)
+    area = da.attrs.get("area")
+    if name is None and hasattr(area, "crs") and hasattr(area, "area_extent"):
+        return area.crs, {}
     if name is None:
         raise ValueError(f"{da.name} is on an x/y grid, but its grid mapping is not one of its coordinates; "
                          "open the source with decode_coords='all', or assign the grid mapping variable "
@@ -265,6 +281,8 @@ def scale_to_magic(kind, da):
         accepted = {**{u: 1.0 / DU_IN_KG_M2 for u in KG_M2}, **{u: 1.0 for u in DOBSON}}
     elif kind == "water_vapour":
         accepted = {u: 1.0 for u in KG_M2}
+    elif kind == "cloud_top_height":
+        accepted = {**{u: 1.0 for u in METRES}, **{u: 1000.0 for u in KILOMETRES}}
     else:
         return 1.0
     if units not in accepted:
@@ -318,7 +336,7 @@ def regrid_input(da, kind, image_time, lat, lon, regridded=None):
     target = np.datetime64(image_time, "s")
     scale = scale_to_magic(kind, da)
     located = None if regridded is None else regridded.located.setdefault(kind, {})
-    for candidate, when, valid in candidates(da, target, KINDS[kind]["daily"]):
+    for candidate, when, valid in candidates(da, target, KINDS[kind]["window"]):
         if candidate.ndim != 2:
             raise ValueError(f"{da.name} has dims {candidate.dims} left after picking the time; expected 2")
 
@@ -347,11 +365,16 @@ def regrid_input(da, kind, image_time, lat, lon, regridded=None):
 
 
 def in_magic_units(kind, values):
-    """Regridded values as magic takes them: albedo outside 0..1 dropped, land as 1 or 0."""
+    """
+    Regridded values as magic takes them: albedo outside 0..1 dropped, land as 1 or 0, and a
+    cloud top height of 0 or less dropped (no cloud).
+    """
     if kind in ("albedo_vis", "albedo_nir"):
         return np.where((values < 0) | (values > 1), np.float32(np.nan), values)
     if kind == "land":
         return np.where(np.isfinite(values) & (values > 0.5), 1, 0).astype(np.float32)
+    if kind == "cloud_top_height":
+        return np.where(values > 0, values, np.float32(np.nan)).astype(np.float32)
     return values
 
 
@@ -411,19 +434,21 @@ def write_inputs(directory, **fields):
         Where to write the files. It is created if needed.
     **fields : xarray.DataArray
         Fields on the output grid, as ``regrid_input`` returns them, by kind: ``aerosol``,
-        ``ozone``, ``water_vapour``, ``albedo_vis``, ``albedo_nir`` and ``land``. The albedo
-        without a land mask gets one where every pixel is land.
+        ``ozone``, ``water_vapour``, ``albedo_vis``, ``albedo_nir``, ``land`` and
+        ``cloud_top_height``. The albedo without a land mask gets one where every pixel is
+        land.
 
     Returns
     -------
     dict of pathlib.Path
-        The written files by table: ``aerosol.nc``, ``ozone.nc``, ``water_vapour.nc`` and
-        ``albedo.nc`` (with both albedos and the land mask), for the tables given.
+        The written files by table: ``aerosol.nc``, ``ozone.nc``, ``water_vapour.nc``,
+        ``albedo.nc`` (with both albedos and the land mask) and ``cloud_top_height.nc``, for
+        the tables given.
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     tables = {"aerosol": ["aerosol"], "ozone": ["ozone"], "water_vapour": ["water_vapour"],
-              "albedo": ["albedo_vis", "albedo_nir", "land"]}
+              "albedo": ["albedo_vis", "albedo_nir", "land"], "cloud_top_height": ["cloud_top_height"]}
     paths = {}
     for table, kinds in tables.items():
         given = {KINDS[k]["name"]: fields[k] for k in kinds if fields.get(k) is not None}

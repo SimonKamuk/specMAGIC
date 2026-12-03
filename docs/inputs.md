@@ -5,7 +5,8 @@ SpecMAGIC needs four things: a **satellite image**, the **clear-sky atmospheric 
 and everything else comes from the static tables described below, all of which are named in
 [`magic-config.asc`](../magic-config.asc). The aerosol, ozone, water vapour and albedo can
 instead be given for the time of the image, see
-[input fields for the time of the image](#input-fields-for-the-time-of-the-image).
+[input fields for the time of the image](#input-fields-for-the-time-of-the-image). A
+[cloud top height](#cloud-top-height) can be given to correct the output for parallax.
 
 That config file is read **positionally** by `loadConfig` in `src/read.cpp`, so the order of
 its value lines is significant: inserting or removing one shifts every subsequent field. The
@@ -260,8 +261,8 @@ The data are not supplied with specMAGIC; you must provide them yourself.
 It builds it again whenever the C++ sources change (`[tool.uv] cache-keys` in
 `pyproject.toml`).
 
-`specmagic.run` takes the image and the inputs, and returns GHI, DNI, CAL and CSR as an
-xarray Dataset. Nothing is written to disk; use `out.to_netcdf(...)` to save the result.
+`specmagic.run` takes the image and the inputs, and returns GHI, DNI, CAL, CSR and CSR_DNI
+as an xarray Dataset. Nothing is written to disk; use `out.to_netcdf(...)` to save the result.
 `help(specmagic.run)` describes every argument, with the dimensions, coordinates and
 attributes it expects.
 
@@ -314,7 +315,9 @@ be opened with `xr.open_dataset(path, mask_and_scale=False)`. Otherwise xarray u
 to radiance, and `specmagic.run` refuses the image.
 
 The image can be the full disc, or a crop of it with its `x`/`y` coordinates in metres. A
-crop is put in its place on an otherwise empty disc, so the output grid must lie inside it.
+crop is put in its place on an otherwise empty disc. Output pixels where the image has no
+data (outside a crop, or NaN in it) have no cloud information, so GHI, DNI and CAL are the
+fill value -1 there; CSR and CSR_DNI need no image and have values.
 
 **A series of images** is an image with one more dimension, such as all images of a day or
 of a month:
@@ -486,7 +489,7 @@ more than 1% of the day pixels (of the land pixels, for albedo) do so.
 ### Provenance in the output files
 
 When input fields are given, the output records where each input came from, as global
-attributes of every output file (GHI, DNI, CAL and CSR all have the same ones) and of the
+attributes of every output file (GHI, DNI, CAL, CSR and CSR_DNI all have the same ones) and of the
 Dataset that `specmagic.run` returns. They let you tell from the output alone which data it
 was made from, and whether part of it fell back to the climatologies. They are metadata
 only: specMAGIC never reads them back. Without inputs, there are none.
@@ -498,6 +501,8 @@ only: specMAGIC never reads them back. Without inputs, there are none.
 | `h2o_source`, `h2o_usage` | water vapour | the same for water vapour |
 | `albedo_vis_source`, `albedo_nir_source`, `albedo_usage` | albedo | the same for the albedo |
 | `input_problems` | any, only if there were problems | every problem reported during the run, separated by `; ` |
+| `cloud_top_height_source` | cloud top height | where the height came from, and which time was used |
+| `satellite_parallax`, `sun_parallax` | cloud top height | what each parallax correction did, see [physics](physics.md#parallax-correction) |
 
 A source attribute is the field's provenance. From `specmagic`, it names the variable, the
 time used and the source, e.g. `wvint run 2026-08-23T13:00 +0 h, valid 2026-08-23T13:00
@@ -547,6 +552,99 @@ or, in Python:
     import xarray as xr
     attrs = xr.open_dataset("out/GHI/GHI202608231300.nc").attrs
     print(attrs["h2o_source"], attrs.get("input_problems", "no problems"))
+
+## Cloud top height
+
+A cloud top height corrects the output for parallax: each cloud is moved back above where it
+is, as seen from the satellite, and the direct beam to where its shadow falls. It is not an
+input to magic: the correction is made after the run, on the output grid. The physics, and
+what is assumed, are described in [physics](physics.md#parallax-correction).
+
+The height is that of the cloud top in metres above the ground, **vertically above each
+position**. Satellite retrievals usually give it where the satellite sees the cloud
+instead, which for MTG over Denmark is about twice the height further north. Such heights
+must first be moved to where the cloud is, e.g. with satpy, whose `ParallaxCorrection` does
+exactly that for heights on the satellite's grid with `orbital_parameters`, as satpy's
+readers give them (e.g. `nwcsaf-geo`'s `ctth_alti`):
+
+    import numpy as np
+    from satpy.modifiers.parallax import ParallaxCorrection
+    from satpy.resample.base import resample_dataset
+
+    area = cth.attrs["area"]
+    moved = resample_dataset(cth, ParallaxCorrection(area)(cth), radius_of_influence=50_000,
+                             fill_value=np.nan)
+    moved = moved.assign_coords(x=cth.x, y=cth.y).assign_attrs(area=area)
+
+satpy warns that it does not check the overlap of the heights with the area; that is
+harmless. `moved` can then be given as the cloud top height.
+
+Where the height and magic disagree about the clouds, magic decides: a height where magic
+sees no cloud is ignored, and a cloud magic sees without a height takes the nearest one
+within 50 km (see [which heights are used](physics.md#which-heights-are-used)).
+
+If the source of the heights fails, a single fixed height can be given instead. It applies
+to every cloud that magic sees.
+
+### From Python
+
+`cloud_top_height` in `specmagic.run` is a number (one fixed height in metres) or a
+DataArray:
+
+- **dims:** a grid and an optional time, as for the
+  [other inputs](#from-python): a regular latitude/longitude grid, a projected `y`/`x` grid
+  with its grid mapping as a coordinate or, as satpy gives it, a pyresample area in the
+  attribute `area`, or the output grid itself.
+- **time:** with a time dimension, the time nearest to the image is used, however far from
+  it. `cloud_top_height_source` records which.
+- **attrs:** `units` must be `"m"` or `"km"` (km is converted to m). A field on the output
+  grid is used as it is, in metres.
+- **values:** NaN, or 0 or less, means no cloud.
+
+It is regridded by the nearest pixel. `parallax_correction` chooses `"satellite"`, `"sun"`
+or `"both"` (the default):
+
+    out = specmagic.run(image, cloud_top_height=moved, grid=(52, 59, 6, 17, 0.025))
+    out = specmagic.run(image, cloud_top_height=5000.0)                   # a fixed height
+    out = specmagic.run(images, cloud_top_height=cth, parallax_correction="satellite")   # cth with time
+
+The satellite's position is taken from the image's `orbital_parameters` attribute, as satpy
+gives it (a dict, or the JSON string satpy's CF writer makes of it): the actual position,
+else the nominal one. Without it, the nominal position of `satellites/<satellite>.toml` is
+used.
+
+A cloud top height that cannot be used (e.g. on a grid that cannot be recognised, or in
+other units) leaves the image uncorrected with a warning, recorded in `input_problems`, or
+raises `RuntimeError` with `strict=True`.
+
+To correct an output you already have, `specmagic.correct_satellite_parallax(out,
+cloud_top_height)` and `specmagic.correct_sun_parallax(out, cloud_top_height)` make each
+correction on the output of one image; for both, call them in that order.
+
+### From the CLI
+
+`scripts/mtg.sh` takes the cloud top height after magic has run, and corrects the files in
+`out/` in place with `py_utils/parallax.py`, which uses the same functions as Python:
+
+    ./scripts/mtg.sh --cloud-top-height cloud_top_height.nc
+    ./scripts/mtg.sh --cloud-top-height 5000 --parallax-correction sun
+
+| Option | Environment variable | Value |
+|---|---|---|
+| `--cloud-top-height HEIGHT\|FILE` | `CLOUD_TOP_HEIGHT` | a fixed height in metres, or a NetCDF file with the variable `cloud_top_height` |
+| `--parallax-correction MODE` | `PARALLAX_CORRECTION` | `satellite`, `sun` or `both` (the default) |
+
+Like the other input files, the file must be on the output grid: the variable
+`cloud_top_height` must have exactly the dimensions `(lat, lon)` of the grid of
+`magic-config.asc`, no time dimension, and be in metres. NaN, its `_FillValue`, or 0 or less
+means no cloud. Its `provenance` attribute, or else the file's path, becomes
+`cloud_top_height_source`. `specmagic.write_inputs(directory, cloud_top_height=...)` writes
+such a file from a field regridded with `specmagic.regrid_input(da, "cloud_top_height",
+time)`.
+
+The satellite's position is that of the image file's `orbital_parameters`, which
+`preprocessMTG.py` keeps from satpy. A file that cannot be used leaves the output
+uncorrected with a warning in `input_problems`, or stops the script with `--strict-inputs`.
 
 ## Unused files and dead config fields
 

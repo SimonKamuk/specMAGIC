@@ -16,6 +16,7 @@ struct Scratch {
     // The same as out_G and out_B in DWD code
     MAGIC_REAL* DNI_spectral = nullptr;
     MAGIC_REAL* GHI_spectral = nullptr;
+    MAGIC_REAL* DNI_clear_spectral = nullptr;   // the beam before the cloud correction
 
     MAGIC_REAL kB = 0.;
     MAGIC_REAL kG = 0.;
@@ -26,10 +27,12 @@ struct Scratch {
         : n(n_in) {
         DNI_spectral = new  MAGIC_REAL[n];
         GHI_spectral = new  MAGIC_REAL[n];
+        DNI_clear_spectral = new  MAGIC_REAL[n];
 
         for (int i = 0; i < n; i++) {
             DNI_spectral[i] = 0.;
             GHI_spectral[i] = 0.;
+            DNI_clear_spectral[i] = 0.;
         }
     }
 
@@ -37,6 +40,7 @@ struct Scratch {
     ~Scratch() {
         delete[] DNI_spectral;
         delete[] GHI_spectral;
+        delete[] DNI_clear_spectral;
 
     }
 
@@ -53,16 +57,19 @@ struct Scratch {
         if (this != &other) {
             delete[] DNI_spectral;
             delete[] GHI_spectral;
+            delete[] DNI_clear_spectral;
 
             n  = other.n;
             DNI_spectral  = other.DNI_spectral;
             GHI_spectral  = other.GHI_spectral;
+            DNI_clear_spectral = other.DNI_clear_spectral;
             kB = other.kB;
             kG = other.kG;
 
             other.n = 0;
             other.DNI_spectral = nullptr;
             other.GHI_spectral = nullptr;
+            other.DNI_clear_spectral = nullptr;
         }
         return *this;
     }
@@ -71,6 +78,7 @@ struct Scratch {
      for (int i = 0; i < n; i++) {
             DNI_spectral[i] = 0.;
             GHI_spectral[i] = 0.;
+            DNI_clear_spectral[i] = 0.;
         }
         
     }
@@ -82,12 +90,14 @@ struct Output {
     Matrix DNI;     // Direct normalised irradiance
     Matrix CAL;     // Effective cloud albedo
     Matrix CSR;     // Clear-sky Radiance
+    Matrix CSR_DNI; // Clear-sky DNI
 
     Output(int rows, int cols)
         : GHI(rows, cols),
           DNI(rows, cols),
           CAL(rows, cols), 
-          CSR(rows, cols) {}
+          CSR(rows, cols),
+          CSR_DNI(rows, cols) {}
 
     void toFile(DateTime& timestamp, Geography& geo, Config& c,
         const std::vector<std::pair<std::string, std::string>>& attributes = {}) {
@@ -118,6 +128,12 @@ struct Output {
         out = c.path+c.out_clear_path;
         fname = makeFilename(timestamp, variable_name, out);
         writeToNetcdf(fname, geo, CSR, timestamp.year, timestamp.month, timestamp.day,
+            seconds, variable_name, attributes);
+
+        variable_name = "CSR_DNI";
+        out = c.path+c.out_clear_dni_path;
+        fname = makeFilename(timestamp, variable_name, out);
+        writeToNetcdf(fname, geo, CSR_DNI, timestamp.year, timestamp.month, timestamp.day,
             seconds, variable_name, attributes);
 
 
@@ -154,6 +170,20 @@ struct Output {
 
     inline void encodeCSR(MAGIC_REAL csr, Area a) {
         this->CSR(a.nlat, a.nlon) = static_cast<MAGIC_INT>(std::lround(csr));
+    }
+
+    // Normal to the beam, as DNI
+    inline void encodeCSR_DNI(MAGIC_REAL dni, MAGIC_REAL angle, Area a) {
+        if (dni >= 0 && angle >= 0) dni /= angle;
+        this->CSR_DNI(a.nlat, a.nlon) = static_cast<MAGIC_INT>(std::lround(dni));
+    }
+
+    // A pixel without image data: no cloud information, so no GHI, DNI or CAL. The clear sky
+    // does not need the image, so CSR and CSR_DNI keep their values.
+    inline void markMissingImage(Area a) {
+        this->GHI(a.nlat, a.nlon) = -1;
+        this->DNI(a.nlat, a.nlon) = -1;
+        this->CAL(a.nlat, a.nlon) = -1;
     }
 
 };

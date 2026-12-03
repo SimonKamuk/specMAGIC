@@ -77,6 +77,7 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
     uint64_t day = 0;
     uint64_t night = 0;
     uint64_t invalid = 0;
+    uint64_t missing = 0;     // day pixels without image data
 
     // Number of loop iterations
     int pixels = geo.nlat * geo.nlon;
@@ -106,7 +107,7 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
         // How this thread's pixels were sourced from the input fields
         InputFields::Usage local_usage;
 
-        #pragma omp for schedule(static, 4096) reduction(+:invalid,night,day)
+        #pragma omp for schedule(static, 4096) reduction(+:invalid,night,day,missing)
         for (int pix = 0; pix < pixels; pix++) {
 
             // An error cannot leave a parallel region (it would terminate the program, and
@@ -224,6 +225,7 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
                             // Calculate the clear-sky DNI at this pixel
                             sc.DNI_spectral[band] = magic(monster, water, ozone, IrradianceMode::Beam, band,
                                 sun.cos_sza, sun.distance, clim);
+                            sc.DNI_clear_spectral[band] = sc.DNI_spectral[band];
 
                             // Get the clearsky value BEFORE cloudysky corrections
                             CSR += sc.GHI_spectral[band];
@@ -245,6 +247,7 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
                         // Per-pixel sum
                         MAGIC_REAL GHI = 0;
                         MAGIC_REAL DNI = 0;
+                        MAGIC_REAL DNI_clear = 0;
 
                         // Sum up the band contributions
                         // Gets the total GHI/DNI for this pixel
@@ -255,6 +258,7 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
 
                             GHI += sc.GHI_spectral[idx];
                             DNI += sc.DNI_spectral[idx];
+                            DNI_clear += sc.DNI_clear_spectral[idx];
 
                         }
 
@@ -262,6 +266,13 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
                         radiation.encodeGHI(GHI, a);
                         radiation.encodeCSR(CSR, a);
                         radiation.encodeDNI(DNI, sun.corrected_cos_sza, a);
+                        radiation.encodeCSR_DNI(DNI_clear, sun.corrected_cos_sza, a);
+
+                        // Counts are 0 or more; the image's fill value is -1
+                        if (img.im.at(line, column) < 0) {
+                            radiation.markMissingImage(a);
+                            missing++;
+                        }
 
                     }
                     break;
@@ -293,6 +304,9 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
 
     // For safety
     printPixels(day, night, invalid);
+    if (missing > 0) {
+        printf("%llu day pixels have no image data, so no GHI, DNI or CAL. \n", static_cast<unsigned long long>(missing));
+    }
 
     // Record which input fields were used
     if (use_inputs) {
