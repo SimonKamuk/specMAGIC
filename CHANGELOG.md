@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added optional input fields for the time of the satellite image (aerosol, ozone, water vapour and a noon black-sky albedo such as LSA SAF's), replacing the climatologies and the land-use albedo where they have values: as on-grid NetCDF files from the CLI (`--aerosol-file`, `--ozone-file`, `--water-vapour-file`, `--albedo-file`, and `--strict-inputs`), or as xarray DataArrays on any grid from the new Python package `specmagic` (`specmagic.run`), which runs the same C++ through pybind11. [!34](https://github.com/dmidk/specMAGIC/pull/34) @SimonKamuk
 - The MODIS albedo can now be the fallback under an albedo input: with `--albedo-fallback MODIS-LANDMAP` and `--albedo-file` (or `albedo_fallback="MODIS-LANDMAP"` and `albedo_vis`/`albedo_nir` in Python), a pixel uses the albedo input, then the MODIS albedo, then the land-use albedo. Before, the two could not be combined. [!37](https://github.com/dmidk/specMAGIC/pull/37) @SimonKamuk
 - Added series of images to the Python package: `specmagic.run` takes an image with one more (time) dimension, runs each image as if alone, and returns the output with a `time` dimension. What the images share is done once: the lookup tables and climatologies are read once per month, the output grid is located in each input's grid once, and a slice of an input is regridded once for all images that use it. [!37](https://github.com/dmidk/specMAGIC/pull/37) @SimonKamuk
-
+- Include the coding standard. [!35](https://github.com/dmidk/specMAGIC/pull/35) @ElloiseFangelLloyd
 - Added a parallax correction from a cloud top height: each cloud is moved back above where it is, as seen from the satellite, and the direct beam to where its shadow falls, on a spherical Earth, after magic and on the output grid. The height is a field (on any grid, with or without time) or one fixed height: `cloud_top_height` and `parallax_correction` in `specmagic.run`, `specmagic.correct_satellite_parallax` and `specmagic.correct_sun_parallax`, and `--cloud-top-height` and `--parallax-correction` in `scripts/mtg.sh` (`py_utils/parallax.py`). See `docs/physics.md`. @SimonKamuk
 - Added the clear-sky DNI, `CSR_DNI`, to the outputs (`out/CSR_DNI` from the CLI). @SimonKamuk
 - `specmagic` recognises a projected input whose grid is a pyresample area in its `area` attribute, as satpy gives it. @SimonKamuk
@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `specmagic` reads only the forecast run and step of the slice it uses, not the whole `forecast_reference_time` and `forecast_period` coordinates along CAMS's `valid_time`, which saves about a second per CAMS field and image. [!37](https://github.com/dmidk/specMAGIC/pull/37) @SimonKamuk
 - `specmagic` takes an image's time from its `start_time` or `time` coordinate before its `start_time` attribute, which a slice of an archive keeps from the whole archive. [!37](https://github.com/dmidk/specMAGIC/pull/37) @SimonKamuk
 - The README leads with the Python package, and the input documentation describes it before the command line. [!37](https://github.com/dmidk/specMAGIC/pull/37) @SimonKamuk
+
+### Fixed
+- Fixed the Kato band indexing in the pixel loop: all 32 bands are now computed, and GHI and DNI are summed over the same bands as CSR. Kato band 32 was previously left out of GHI and DNI, which made them slightly too low (about 0.1 %). [!38](https://github.com/dmidk/specMAGIC/pull/38) @SimonKamuk @ElloiseFangelLloyd
 
 
 ## [v1.0.0]
