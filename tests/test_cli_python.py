@@ -108,25 +108,36 @@ def without_inputs(case):
     return specmagic.run(case.image, home=case.home)
 
 
-def run_cli(case, files, albedo_fallback="LANDMAP"):
-    """The CLI's outputs and their global attributes, for the given input files."""
+def stamp(when):
+    """The time as in the names of the CLI's output files, YYYYMMDDHHMM."""
+    return str(when).replace("-", "").replace("T", "").replace(":", "")
+
+
+def run_cli(case, files, albedo_fallback="LANDMAP", clear_sky_time=None):
+    """
+    The CLI's outputs and their global attributes, for the given input files: for the image,
+    or without it only CSR, for clear_sky_time.
+    """
     env = {**os.environ, "SATELLITE": "mtg", "ALBEDO_FALLBACK": albedo_fallback, "STRICT_INPUTS": "0", "OMP_NUM_THREADS": "4",
            "AEROSOL_FILE": str(files.get("aerosol", "")), "OZONE_FILE": str(files.get("ozone", "")),
            "WATER_VAPOUR_FILE": str(files.get("water_vapour", "")), "ALBEDO_FILE": str(files.get("albedo", ""))}
+    env.pop("CLEAR_SKY_TIME", None)
+    if clear_sky_time is not None:
+        env["CLEAR_SKY_TIME"] = stamp(clear_sky_time)
     subprocess.run([str(MAGIC), f"{case.home}/", "vis_06", "0"], cwd=case.home, env=env, check=True,
                    stdout=subprocess.DEVNULL)
 
-    stamp = str(START).replace("-", "").replace("T", "").replace(":", "")
+    when = START if clear_sky_time is None else clear_sky_time
     out = {}
-    for name in OUTPUTS:
-        with xr.open_dataset(case.home / "out" / name / f"{name}{stamp}.nc", mask_and_scale=False) as ds:
+    for name in OUTPUTS if clear_sky_time is None else ("CSR",):
+        with xr.open_dataset(case.home / "out" / name / f"{name}{stamp(when)}.nc", mask_and_scale=False) as ds:
             out[name] = ds[name].values[0]
             attrs = dict(ds.attrs)
     return out, attrs
 
 
-def assert_outputs_equal(a, b):
-    for name in OUTPUTS:
+def assert_outputs_equal(a, b, names=OUTPUTS):
+    for name in names:
         np.testing.assert_array_equal(np.asarray(a[name]), np.asarray(b[name]), err_msg=name)
 
 
@@ -287,6 +298,49 @@ def test_series_over_a_day_and_month_boundary(case):
         one = specmagic.run(series.isel(start_time=i), home=case.home, **inputs)
         assert_outputs_equal(out.isel(time=i), one)
         assert out.albedo_vis_source.values[i] == one.attrs["albedo_vis_source"]
+
+
+## ------ The clear sky alone, without an image ------
+
+# Another time than START, so that the CLI's image outputs of START cannot be mistaken for these
+CLEAR_SKY_START = np.datetime64("2026-06-21T13:30")
+
+
+def test_clear_sky_cli_and_python_agree(case):
+    cli, cli_attrs = run_cli(case, case.files, clear_sky_time=CLEAR_SKY_START)
+    py = specmagic.run(time=CLEAR_SKY_START, home=case.home, **case.inputs)
+
+    assert list(py.data_vars) == ["CSR"]
+    assert py.time.values == CLEAR_SKY_START
+    assert_outputs_equal(py, cli, ("CSR",))
+    assert py.attrs == cli_attrs
+    assert (py.CSR.values > 0).mean() > 0.5
+
+    # Only CSR is written
+    for name in ("GHI", "DNI", "CAL"):
+        assert not (case.home / "out" / name / f"{name}{stamp(CLEAR_SKY_START)}.nc").exists()
+
+
+def test_clear_sky_is_close_to_the_csr_of_the_image(case, without_inputs):
+    # The same but for the time of each pixel: the image's lines are at the time the
+    # satellite scanned them, up to its 10 minutes after START, the clear sky's all at START
+    clear = specmagic.run(time=START, home=case.home)
+    day = without_inputs.CSR.values > 0
+    np.testing.assert_array_equal(clear.CSR.values > 0, day)
+    np.testing.assert_allclose(clear.CSR.values[day], without_inputs.CSR.values[day], rtol=0.02)
+
+    # Where the image has no GHI, the clear sky has none either
+    np.testing.assert_array_equal(clear.CSR.values == -1, without_inputs.GHI.values == -1)
+
+
+def test_clear_sky_series_is_each_time_in_turn(case):
+    times = np.array(["2026-06-21T12:00", "2026-06-21T17:00"], dtype="datetime64[ns]")
+    out = specmagic.run(time=times, home=case.home, **case.inputs)
+
+    np.testing.assert_array_equal(out.time.values, times)
+    assert list(out.data_vars) == ["CSR"]
+    for i, when in enumerate(times):
+        assert_outputs_equal(out.isel(time=i), specmagic.run(time=when, home=case.home, **case.inputs), ("CSR",))
 
 
 ## ------ MODIS under the albedo input ------

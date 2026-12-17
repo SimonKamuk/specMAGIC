@@ -45,6 +45,9 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
 
     const MAGIC_EXACT satellite_longitude_deg = img.info.subsatellite_longitude_deg;
 
+    // Without an image, only the clear sky (CSR) is computed: no cloud index, GHI or DNI
+    const bool clear_sky_only = !img.has_pixels;
+
     if (tables.month != img.timestamp.month) {
         throw std::invalid_argument("the tables are of month " + std::to_string(tables.month)
             + ", the image of month " + std::to_string(img.timestamp.month));
@@ -124,17 +127,28 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
                 a.makeArea(geo, pix, satellite_longitude_deg);
 
                 // Get the pixel position in line and columns
-                unsigned int col, lin;
+                int line = 0; int column = 0;
+                MAGIC_EXACT UTC_time;
 
-                MAGIC_EXACT lon_for_projection = a.lon - (satellite_longitude_deg / RADTODEGREE);
-                Satellite::geo2Image(a.lat, lon_for_projection, img.info, col, lin);
+                if (clear_sky_only) {
 
-                int line = lin; int column = col;
-                if (img.info.flip_vertical) line = Satellite::flipVertical(lin, img.info.num_lines);
-                if (img.info.flip_horizontal) column = Satellite::flipHorizontal(col, img.info.num_columns);
+                    // No image, so no scan: every pixel is at the given time
+                    UTC_time = img.timestamp.hour + img.timestamp.minute / 60.0;
 
-                // Get the time (as experienced by satellite)
-                MAGIC_EXACT UTC_time = Satellite::calcObsTime(line, img.info, img.timestamp);
+                } else {
+
+                    unsigned int col, lin;
+
+                    MAGIC_EXACT lon_for_projection = a.lon - (satellite_longitude_deg / RADTODEGREE);
+                    Satellite::geo2Image(a.lat, lon_for_projection, img.info, col, lin);
+
+                    line = lin; column = col;
+                    if (img.info.flip_vertical) line = Satellite::flipVertical(lin, img.info.num_lines);
+                    if (img.info.flip_horizontal) column = Satellite::flipHorizontal(col, img.info.num_columns);
+
+                    // Get the time (as experienced by satellite)
+                    UTC_time = Satellite::calcObsTime(line, img.info, img.timestamp);
+                }
 
                 // Calculate all the other sun geometry things
                 SolarParameters sun = SunGeometry::solarParameters(img.timestamp, UTC_time, a);
@@ -151,6 +165,9 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
                     {
                         invalid++;
                         radiation.GHI(a.nlat, a.nlon) = -1;
+
+                        // Only CSR is written without an image, so it marks the invalid pixels
+                        if (clear_sky_only) radiation.CSR(a.nlat, a.nlon) = -1;
 
                         // Many possible reasons for pixel being invalid
                         // Sun close to horizon, or viewing angle too far away
@@ -198,15 +215,20 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
                         // Correction for an FCI measuring fault
                         SunGeometry::correctZenithAngle(sun);
 
-                        // Calculate the CAL for this pixel
-                        MAGIC_REAL cal = effectiveCloudAlbedo(img, sun, climatologies, albedo_fallback, alb,
-                            modis, inputs, a, clim, line, column);
+                        // The CAL and the clear sky index, from the image (none without one)
+                        MAGIC_REAL k = 0;
+                        if (!clear_sky_only) {
 
-                        // Put the CAL into the radiation matrix
-                        radiation.encodeCAL(cal, a);
+                            // Calculate the CAL for this pixel
+                            MAGIC_REAL cal = effectiveCloudAlbedo(img, sun, climatologies, albedo_fallback, alb,
+                                modis, inputs, a, clim, line, column);
 
-                        // Get the clear sky index
-                        MAGIC_REAL k = Reflectivity::clearSkyIndex(cal);
+                            // Put the CAL into the radiation matrix
+                            radiation.encodeCAL(cal, a);
+
+                            // Get the clear sky index
+                            k = Reflectivity::clearSkyIndex(cal);
+                        }
 
                         MAGIC_REAL CSR = 0;
                         for (int band = KATO_MIN - 1; band < KATO_MAX; band++) {
@@ -221,12 +243,15 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
                             sc.GHI_spectral[band] = magic(clear_sky_lut, water, ozone, IrradianceMode::Global, band,
                                 sun.cos_sza, sun.distance, clim);
 
+                            // Get the clearsky value BEFORE cloudysky corrections
+                            CSR += sc.GHI_spectral[band];
+
+                            // Without an image, the clear sky is all there is
+                            if (clear_sky_only) continue;
+
                             // Calculate the clear-sky DNI at this pixel
                             sc.DNI_spectral[band] = magic(clear_sky_lut, water, ozone, IrradianceMode::Beam, band,
                                 sun.cos_sza, sun.distance, clim);
-
-                            // Get the clearsky value BEFORE cloudysky corrections
-                            CSR += sc.GHI_spectral[band];
 
                             // Eq. 13 of Mueller et al 2012
                             sc.GHI_spectral[band] *= k;
@@ -238,6 +263,11 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
 
 
                         }
+
+                        radiation.encodeCSR(CSR, a);
+
+                        // Without an image, this pixel is done (leaves the switch)
+                        if (clear_sky_only) break;
 
                         // Wavelength correction for the cloudy sky
                         wavelengthCorrectionCloudySky(lc, k, sc.GHI_spectral);
@@ -256,7 +286,6 @@ MagicRun runMagic(Config& c, Image& img, Geography& geo, MagicTables& tables, Al
 
                         // Put these values in the matrices
                         radiation.encodeGHI(GHI, a);
-                        radiation.encodeCSR(CSR, a);
                         radiation.encodeDNI(DNI, sun.corrected_cos_sza, a);
 
                     }

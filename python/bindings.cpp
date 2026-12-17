@@ -67,7 +67,21 @@ struct Session {
     py::dict run(const std::string& channel, Counts counts, int resolution, std::tuple<int, int, int, int, int> start,
         const std::map<std::string, std::pair<Values, std::string>>& fields,
         const std::map<std::string, std::string>& problems, bool strict);
+
+    // Without an image: only the clear sky (CSR), at the given time
+    py::dict clearSky(std::tuple<int, int, int, int, int> start,
+        const std::map<std::string, std::pair<Values, std::string>>& fields,
+        const std::map<std::string, std::string>& problems, bool strict);
+
+private:
+    py::dict runImage(Image& img, const std::map<std::string, std::pair<Values, std::string>>& fields,
+        const std::map<std::string, std::string>& problems, bool strict);
 };
+
+static DateTime dateTime(std::tuple<int, int, int, int, int> start) {
+    auto [year, month, day, hour, minute] = start;
+    return DateTime(year, month, day, hour, minute);
+}
 
 py::dict Session::run(const std::string& channel, Counts counts, int resolution,
     std::tuple<int, int, int, int, int> start,
@@ -77,10 +91,23 @@ py::dict Session::run(const std::string& channel, Counts counts, int resolution,
     if (counts.ndim() != 2) throw std::invalid_argument("the image must be 2-D (y, x)");
 
     Image img;
-    auto [year, month, day, hour, minute] = start;
     img.fromArray(channel, satellite, home, counts.data(), static_cast<int>(counts.shape(0)),
-        static_cast<int>(counts.shape(1)), resolution, DateTime(year, month, day, hour, minute));
+        static_cast<int>(counts.shape(1)), resolution, dateTime(start));
+    return runImage(img, fields, problems, strict);
+}
 
+py::dict Session::clearSky(std::tuple<int, int, int, int, int> start,
+    const std::map<std::string, std::pair<Values, std::string>>& fields,
+    const std::map<std::string, std::string>& problems, bool strict) {
+
+    Image img;
+    img.navigationOnly(satellite, home, dateTime(start));
+    return runImage(img, fields, problems, strict);
+}
+
+// The run of an image, or of the clear sky alone for an image without pixels
+py::dict Session::runImage(Image& img, const std::map<std::string, std::pair<Values, std::string>>& fields,
+    const std::map<std::string, std::string>& problems, bool strict) {
 
     Geography geo = outputGrid(c, img.info.subsatellite_longitude_deg);
 
@@ -129,9 +156,11 @@ py::dict Session::run(const std::string& channel, Counts counts, int resolution,
     if (inputs.request.albedo) usage["albedo_usage"] = tally(result.usage.albedo);
 
     py::dict out;
-    out["GHI"] = toNumpy(result.radiation.GHI);
-    out["DNI"] = toNumpy(result.radiation.DNI);
-    out["CAL"] = toNumpy(result.radiation.CAL);
+    if (img.has_pixels) {
+        out["GHI"] = toNumpy(result.radiation.GHI);
+        out["DNI"] = toNumpy(result.radiation.DNI);
+        out["CAL"] = toNumpy(result.radiation.CAL);
+    }
     out["CSR"] = toNumpy(result.radiation.CSR);
     out["lat"] = toNumpy(geo.lat, geo.nlat);
     out["lon"] = toNumpy(geo.lon, geo.nlon);
@@ -147,7 +176,9 @@ PYBIND11_MODULE(_magic, m) {
         .def(py::init<const std::string&, const std::string&, const std::string&, std::optional<Grid>>(),
             py::arg("home"), py::arg("satellite"), py::arg("albedo_fallback"), py::arg("grid"))
         .def("run", &Session::run, py::arg("channel"), py::arg("counts"), py::arg("resolution"),
-            py::arg("start"), py::arg("fields"), py::arg("problems"), py::arg("strict"));
+            py::arg("start"), py::arg("fields"), py::arg("problems"), py::arg("strict"))
+        .def("clear_sky", &Session::clearSky, py::arg("start"), py::arg("fields"), py::arg("problems"),
+            py::arg("strict"));
     m.def("usage_summary",
         [](uint64_t input, uint64_t climatology, uint64_t clipped, uint64_t water,
            std::optional<std::string> albedo_fallback) {

@@ -13,6 +13,9 @@ The input fields can be on their own grids, as from CAMS, DINI or LSA SAF. For e
 slice that suits the image is picked and regridded onto the output grid here, in Python, and
 then passed to the same C++ code that the CLI runs. The image can also be a series, such as a
 day of images, with one more dimension: specmagic.run(images.sel(start_time="2026-07-15"), ...).
+
+Without an image, only the clear sky (CSR) is computed, for the given time or times:
+specmagic.run(time="2026-07-15T12:00", aerosol=cams.aod550).
 """
 import os
 from pathlib import Path
@@ -117,10 +120,11 @@ def write_image(image, directory, satellite="mtg"):
     return satellite_image(satellite).write_image(image, directory)
 
 
-def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, albedo_nir=None, land=None,
-        albedo_fallback="LANDMAP", strict=False, grid=None, satellite="mtg", home=None):
+def run(image=None, *, time=None, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, albedo_nir=None,
+        land=None, albedo_fallback="LANDMAP", strict=False, grid=None, satellite="mtg", home=None):
     """
-    Run specMAGIC on a satellite image, or on a series of images.
+    Run specMAGIC on a satellite image, or on a series of images. Without an image, compute
+    only the clear sky (CSR) for a time, or a series of times.
 
     All arrays are xarray DataArrays, from anything xarray can open: a satpy Scene, zarr
     archives or NetCDF files. Lazily opened data is only read where it is needed, and
@@ -130,8 +134,9 @@ def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, 
 
     Parameters
     ----------
-    image : xarray.DataArray
-        One channel of the satellite, as satpy gives it.
+    image : xarray.DataArray, optional
+        One channel of the satellite, as satpy gives it. Without it, give ``time``, and only
+        the clear sky is computed.
 
         - dims: ``(y, x)`` for one image. For a series, add one dimension in front, of any
           name, e.g. ``(start_time, y, x)``.
@@ -164,6 +169,14 @@ def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, 
           the Sun-Earth distance, then rounded. A warning is given if satpy's
           ``radiance_unit_conversion_coefficient`` attribute does not match that
           calibration.
+    time : str, datetime, numpy.datetime64 or a sequence of them, optional
+        Only without an image: the time (UTC) for which to compute the clear sky. A sequence
+        of times is a series, run as for a series of images. The image's time is its own, so
+        ``time`` cannot be given with an image.
+
+        Without an image there is no scan, so every pixel is at this time, whereas with an
+        image each line is at the time the satellite scanned it. The satellite still gives
+        the output grid and the pixels that are too far from the point below it.
     aerosol : xarray.DataArray, optional
         Aerosol optical depth at 550 nm, e.g. CAMS ``aod550``.
 
@@ -234,7 +247,8 @@ def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, 
         The output grid, ``(lat_min, lat_max, lon_min, lon_max, resolution)`` in degrees.
         By default, the grid of ``magic-config.asc``.
     satellite : str, default "mtg"
-        The satellite that took the image. Only MTG is supported.
+        The satellite that took the image. Only MTG is supported. Without an image, any
+        satellite with a ``satellites/<satellite>.toml`` can be given.
     home : str or pathlib.Path, optional
         The directory with ``magic-config.asc``, ``luts``, ``climatologies`` and
         ``satellites``. By default ``$SPECMAGIC_HOME``, or else the repository.
@@ -252,7 +266,10 @@ def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, 
 
           All are 0 at night. Pixels that cannot be computed (sun close to the horizon, or
           too far from the point below the satellite) have GHI -1 and the others 0.
-        - coords: ``lat`` and ``lon`` in degrees, and ``time``, when the image was taken.
+
+          Without an image, only ``CSR``, which is -1 at the pixels that cannot be computed.
+        - coords: ``lat`` and ``lon`` in degrees, and ``time``, when the image was taken
+          (or ``time``, without an image).
         - attrs (only when inputs are given): for each input, ``*_source`` says where it came
           from and which time was used, and ``*_usage`` how many of the day pixels used it.
           ``input_problems`` lists any problems. For a series, ``*_usage`` counts the day
@@ -263,7 +280,8 @@ def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, 
     ------
     ValueError
         If the image cannot be used (wrong dims, attributes or calibration, or two images
-        of a series with the same time), if only one of ``albedo_vis`` and ``albedo_nir``
+        of a series with the same time), if neither or both of ``image`` and ``time`` are
+        given, if ``time`` repeats a time, if only one of ``albedo_vis`` and ``albedo_nir``
         is given, or if ``albedo_fallback`` is unknown.
     NotImplementedError
         If the satellite is not supported.
@@ -321,14 +339,30 @@ def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, 
     >>> images = xr.open_zarr("vis.zarr").vis_06.sel(start_time="2025-03-13")
     >>> out = specmagic.run(images, aerosol=cams.aod550, ozone=cams.gtco3,
     ...                     **specmagic.lsasaf_albedo(lsasaf), grid=(52, 59, 6, 17, 0.025))
+
+    The clear sky alone, for every hour of a day:
+
+    >>> hours = pd.date_range("2025-03-13", periods=24, freq="h")
+    >>> csr = specmagic.run(time=hours, aerosol=cams.aod550, grid=(52, 59, 6, 17, 0.025)).CSR
     """
-    series = [dim for dim in image.dims if dim not in ("y", "x")] if image.ndim > 2 else []
-    if len(series) > 1:
-        raise ValueError(f"the image has the dimensions {image.dims}; expected y, x and at most one more, "
-                         "the time of a series")
+    if (image is None) == (time is None):
+        raise ValueError("give either an image, or a time for the clear sky alone (not both)")
+
+    if image is None:
+        # As naive datetimes in UTC, as magic takes them; a time with a time zone is converted
+        times = list(pd.to_datetime(np.atleast_1d(np.asarray(time, dtype=object)), utc=True)
+                     .tz_localize(None).to_pydatetime())
+        if len(set(times)) < len(times):
+            raise ValueError("the times repeat; each time of a series must be different")
+        series = [] if np.ndim(time) == 0 else ["time"]
+    else:
+        series = [dim for dim in image.dims if dim not in ("y", "x")] if image.ndim > 2 else []
+        if len(series) > 1:
+            raise ValueError(f"the image has the dimensions {image.dims}; expected y, x and at most one more, "
+                             "the time of a series")
+        reader = satellite_image(satellite)
 
     home = Path(home) if home else default_home()
-    reader = satellite_image(satellite)
     lat, lon = output_grid(home, satellite, grid)
 
     given = {"aerosol": aerosol, "ozone": ozone, "water_vapour": water_vapour,
@@ -354,17 +388,27 @@ def run(image, *, aerosol=None, ozone=None, water_vapour=None, albedo_vis=None, 
                              "as a coordinate start_time or time along the series dimension")
         done.add(when)
         regridded.next_image()
-        return run_image(session, counts, resolution, when, channel, given, lat, lon, strict, regridded)
+        return run_image(session, when, given, lat, lon, strict, regridded, (counts, resolution, channel))
+
+    def clear_sky_one(when):
+        regridded.next_image()
+        return run_image(session, when, given, lat, lon, strict, regridded)
+
+    if image is None:
+        if not series:
+            return clear_sky_one(times[0])[0]
+        return join_series([clear_sky_one(when) for when in times], albedo_fallback)
 
     if not series:
         return run_one(image)[0]
     return join_series([run_one(image.isel({series[0]: i})) for i in range(image.sizes[series[0]])], albedo_fallback)
 
 
-def run_image(session, counts, resolution, when, channel, given, lat, lon, strict, regridded):
+def run_image(session, when, given, lat, lon, strict, regridded, image=None):
     """
     One image through magic: the output as a Dataset, and the day pixel counts behind its
-    usage attributes.
+    usage attributes. image is (counts, resolution, channel); without it, only the clear sky
+    (CSR) is computed, for the time when.
     """
     # An input that cannot be put on the output grid is handed to magic as a problem, which
     # falls back to the climatology, or stops the run if strict, as for the CLI's files
@@ -379,13 +423,18 @@ def run_image(session, counts, resolution, when, channel, given, lat, lon, stric
 
     arrays = {f.name: (np.ascontiguousarray(f.values, dtype=np.float32), f.attrs["provenance"])
               for f in fields.values()}
-    raw = session.run(channel, counts, resolution, (when.year, when.month, when.day, when.hour, when.minute),
-                      arrays, problems, strict)
+    start = (when.year, when.month, when.day, when.hour, when.minute)
+    if image is None:
+        raw = session.clear_sky(start, arrays, problems, strict)
+    else:
+        counts, resolution, channel = image
+        raw = session.run(channel, counts, resolution, start, arrays, problems, strict)
 
-    out = xr.Dataset({name: (("lat", "lon"), raw[name], {"units": units}) for name, units in OUTPUT_UNITS.items()},
+    out = xr.Dataset({name: (("lat", "lon"), raw[name], {"units": units})
+                      for name, units in OUTPUT_UNITS.items() if name in raw},
                      coords={"lat": raw["lat"], "lon": raw["lon"], "time": np.datetime64(when, "ns")},
                      attrs=dict(raw["attributes"]))
-    for name in OUTPUT_UNITS:
+    for name in out.data_vars:
         out[name].encoding["_FillValue"] = FILL
     return out, dict(raw["usage"])
 
@@ -408,6 +457,6 @@ def join_series(runs, albedo_fallback):
 
     for key in dict.fromkeys(key for ds, _ in runs for key in ds.attrs if key not in totals):
         out.coords[key] = ("time", [ds.attrs.get(key, "") for ds, _ in runs])
-    for name in OUTPUT_UNITS:
+    for name in out.data_vars:
         out[name].encoding["_FillValue"] = FILL
     return out

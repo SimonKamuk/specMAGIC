@@ -47,7 +47,9 @@ usage() {
     echo "  --strict-inputs       Stop if a given input file is not usable, instead of warning and"
     echo "                        falling back to the climatologies"
     echo "  --demo                Use demo data (default)"
-    echo "  --no-demo             Use user-specified MTG_RAW_DIR instead of demo data"
+    echo "  --no-demo             Use user-specified MTG_RAW_DIR instead of demo data. Without"
+    echo "                        MTG_RAW_DIR there is no satellite image, and only the clear sky"
+    echo "                        (CSR) is computed for --ref-time"
     echo "  --clean               Delete existing outputs before running"
     echo "  --noclean             Keep existing outputs"
     echo "  --no-rebuild          Skip magic rebuild"
@@ -213,17 +215,17 @@ else
 
 fi
 
-# MTG raw directory must be supplied if not in demo mode
+# Without the MTG raw directory (and not in demo mode) there is no satellite image, and only
+# the clear sky is computed
+CLEAR_SKY_ONLY=0
 if [[ "$DEMO" -eq 1 ]]; then
     MTG_RAW_DIR="${ROOT}/test_data"
-else
-    if [[ -z "$MTG_RAW_DIR" ]]; then
-        echo "Error: MTG_RAW_DIR is not set."
-        echo "Set it with, for example:"
-        echo "  export MTG_RAW_DIR=/path/to/MTG_data"
-        echo " or else run specMAGIC in demo mode."
-        exit 1
-    fi
+elif [[ -z "$MTG_RAW_DIR" ]]; then
+    CLEAR_SKY_ONLY=1
+    echo "MTG_RAW_DIR is not set, so there is no satellite image: computing only the clear sky (CSR)."
+    echo "To compute GHI, DNI and CAL as well, set it with, for example:"
+    echo "  export MTG_RAW_DIR=/path/to/MTG_data"
+    echo " or else run specMAGIC in demo mode."
 fi
 
 ## Parse time of interest
@@ -267,22 +269,35 @@ export HDF5_PLUGIN_PATH="$(uv run python -c 'import hdf5plugin; print(hdf5plugin
 export CHATTY="$VERBOSE"
 
 echo " ------------------------------------------------------------------ "
-echo "Preparing MTG data for UTC time $(date +"%d/%m/%Y %H:%M" --date="$REF_TIME") ($REF_TIME)..."
 
-## Preprocess
-uv run python "$ROOT/py_utils/preprocessMTG.py" "$ymd" "$cycle" "$CHANNEL" "$MTG_RAW_DIR" "$MTG_READY_DIR" "$FIGS_DIR" $EXTENT\
-    || { echo "Failed to preprocess MTG data!!" >&2; exit 1; }
+if [[ "$CLEAR_SKY_ONLY" -eq 1 ]]; then
 
-echo "Finished pre-processing MTG data."
+    # The clear sky for the time itself, as YYYYMMDDHHMM
+    export CLEAR_SKY_TIME="${ymd}${hh}${mm}"
+    PRODUCTS="CSR"
 
-## Build list of handled data files
-cd "$MTG_READY_DIR"
-# take only the newest file
-# matches regardless of resolution
-filename="/*-${CHANNEL}-${ymd}*-${cycle}.nc"
-rm -f "$ROOT/image_list.txt"
-ls -t $MTG_READY_DIR$filename | sed -n 1p > "$ROOT/image_list.txt"
-cd "$ROOT"
+else
+
+    unset CLEAR_SKY_TIME   # magic reads the image, even if this is set in the environment
+    PRODUCTS=""
+    echo "Preparing MTG data for UTC time $(date +"%d/%m/%Y %H:%M" --date="$REF_TIME") ($REF_TIME)..."
+
+    ## Preprocess
+    uv run python "$ROOT/py_utils/preprocessMTG.py" "$ymd" "$cycle" "$CHANNEL" "$MTG_RAW_DIR" "$MTG_READY_DIR" "$FIGS_DIR" $EXTENT\
+        || { echo "Failed to preprocess MTG data!!" >&2; exit 1; }
+
+    echo "Finished pre-processing MTG data."
+
+    ## Build list of handled data files
+    cd "$MTG_READY_DIR"
+    # take only the newest file
+    # matches regardless of resolution
+    filename="/*-${CHANNEL}-${ymd}*-${cycle}.nc"
+    rm -f "$ROOT/image_list.txt"
+    ls -t $MTG_READY_DIR$filename | sed -n 1p > "$ROOT/image_list.txt"
+    cd "$ROOT"
+
+fi
 
 ## Build C++ only if requested
 if [[ "$REBUILD" == "1" ]]; then
@@ -311,7 +326,7 @@ echo "Calling magic..."
 
 
 ## Post-process plots
-uv run python "$ROOT/py_utils/post.py" "$OUTPATH" "$FIGS_DIR" $EXTENT || { echo "Failed to post-process MTG data!!" >&2; exit 1; }
+uv run python "$ROOT/py_utils/post.py" "$OUTPATH" "$FIGS_DIR" $EXTENT $PRODUCTS || { echo "Failed to post-process MTG data!!" >&2; exit 1; }
 
 echo "Done! Thanks for now."
 echo " ------------------------------------------------------------------ "

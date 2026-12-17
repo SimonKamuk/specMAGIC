@@ -107,6 +107,20 @@ Each image is run as if alone, and the output has a `time` dimension. What the i
 
 See [the input documentation](docs/inputs.md#from-python) for the image formats, the input fields, how they are picked and regridded, and the output attributes.
 
+### The clear sky alone, without an image
+
+The clear-sky irradiance (CSR) does not depend on the satellite image, only on the time, the sun and the atmosphere. Without an image, give a time, or a series of times, and only CSR is computed, with the same input fields:
+
+```python
+import pandas as pd
+
+hours = pd.date_range("2026-08-23", periods=24, freq="h")
+out = specmagic.run(time=hours, aerosol=cams.aod550, grid=(52, 59, 6, 17, 0.025))
+out.CSR    # (time, lat, lon); no GHI, DNI or CAL
+```
+
+With an image, each line of it is at the time the satellite scanned it, up to 10 minutes after the start for MTG; without one, every pixel is at the given time. The satellite (`satellite=`, MTG by default) still gives the output grid, and the pixels too far from the point below it, which are -1 in CSR, as are those where the sun is too close to the horizon.
+
 ## Using specMAGIC from the command line
 
 The driver script `scripts/mtg.sh` pre-processes MTG level 1c files, builds and runs the specMAGIC program on them, and plots the result. It writes GHI, DNI, CAL and CSR as NetCDF files under `out/`.
@@ -147,6 +161,14 @@ Then call the code with a timestamp specified
 ```bash
 ./scripts/mtg.sh --ref-time "Yesterday 08:00"
 ```
+
+Without `MTG_RAW_DIR` (and not in demo mode) there is no satellite image, and only the clear sky (CSR) is computed for `--ref-time`:
+
+```bash
+./scripts/mtg.sh --ref-time "2026-08-23 13:00"
+```
+
+The `magic` program does this when the environment variable `CLEAR_SKY_TIME` gives the time as `YYYYMMDDHHMM`; it then reads no image and writes only CSR.
 
 The timestamp is in 24-hour hour time (so use "Yesterday 13:00" rather than "Yesterday 1pm"). Explicit calendar dates can all be passed. All of the below are accepted datetime formats. 
 ```bash

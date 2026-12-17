@@ -29,7 +29,8 @@ int main(int argc, char* argv[]) {
         fprintf(stderr,
             "Usage: %s <home-directory> <channel> <timer-flag>\n"
             "Expected exactly 3 input arguments, but received %d.\n"
-            "Example: %s /path/to/home ir_105 1\n",
+            "Example: %s /path/to/home ir_105 1\n"
+            "Without a satellite image, set CLEAR_SKY_TIME=YYYYMMDDHHMM to compute only the clear sky.\n",
             argv[0], argc - 1, argv[0]);
         return 1;
     }
@@ -42,10 +43,25 @@ int main(int argc, char* argv[]) {
     // Get setup from the configuration file
     Config c = loadConfig("magic-config.asc", home);
 
-    // Read in the actual satellite image and its metadata
+    // Without a satellite image, CLEAR_SKY_TIME (YYYYMMDDHHMM, UTC) gives the time, and only
+    // the clear sky (CSR) is computed; the channel is then not used
+    std::string clear_sky_time = envString("CLEAR_SKY_TIME");
+    bool clear_sky_only = !clear_sky_time.empty();
+
     Image img;
-    img.initfromFile(c.path+c.cloud_list);
-    img.readImage(channel, satelliteFromEnv(), home);
+    if (clear_sky_only) {
+        DateTime time;
+        if (clear_sky_time.size() != 12 || !Image::parse_datetime(clear_sky_time, time)) {
+            fprintf(stderr, "CLEAR_SKY_TIME must be YYYYMMDDHHMM, not '%s'\n", clear_sky_time.c_str());
+            return 1;
+        }
+        img.navigationOnly(satelliteFromEnv(), home, time);
+        printf("No satellite image: computing the clear sky (CSR) only.\n");
+    } else {
+        // Read in the actual satellite image and its metadata
+        img.initfromFile(c.path+c.cloud_list);
+        img.readImage(channel, satelliteFromEnv(), home);
+    }
 
     AlbedoFallback albedo_fallback = albedoFallbackFromEnv();
 
@@ -68,7 +84,7 @@ int main(int argc, char* argv[]) {
     MagicRun run = runMagic(c, img, geo, tables, albedo_fallback, inputs);
 
     // Output information to file, recording which input fields were used
-    run.radiation.toFile(img.timestamp, geo, c, run.attributes);
+    run.radiation.toFile(img.timestamp, geo, c, run.attributes, clear_sky_only);
 
     // Stop the timer
     double end_time = omp_get_wtime();

@@ -59,7 +59,8 @@ struct MagicTables {
 // The output grid of the config, shifted with the satellite's longitude
 Geography outputGrid(Config& c, MAGIC_EXACT subsatellite_longitude_deg);
 
-// GHI, DNI, CAL and CSR of every pixel of the output grid. The input fields must already
+// GHI, DNI, CAL and CSR of every pixel of the output grid; only CSR for an image without
+// pixels (Image::navigationOnly), whose CSR is -1 where the pixel is invalid. The input fields must already
 // have been loaded or set for that grid (InputFields::Inputs::load or set).
 // The tables must be those of the image's month, with MODIS loaded if albedo_fallback is MODIS.
 // albedo_fallback is the albedo where there is no albedo input: the land-use or MODIS albedo.

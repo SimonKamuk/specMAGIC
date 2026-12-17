@@ -234,6 +234,18 @@ def test_image_with_two_more_dimensions_is_refused():
         specmagic.run(image, home="/nonexistent")
 
 
+@pytest.mark.parametrize("kwargs, problem", [
+    ({}, "either an image, or a time"),
+    ({"image": xr.DataArray(np.zeros((2, 2), np.int16), dims=("y", "x")), "time": "2026-06-21T12:00"},
+     "either an image, or a time"),
+    ({"time": ["2026-06-21T12:00", "2026-06-21T12:00"]}, "the times repeat"),
+])
+def test_image_or_time_for_the_clear_sky(kwargs, problem):
+    # Before anything is read, so no home is needed
+    with pytest.raises(ValueError, match=problem):
+        specmagic.run(home="/nonexistent", **kwargs)
+
+
 def test_other_satellites_are_refused():
     with pytest.raises(NotImplementedError, match="cannot read images of 'msg'"):
         satellite_image("msg")

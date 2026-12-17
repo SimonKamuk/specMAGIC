@@ -89,39 +89,27 @@ struct Output {
           CAL(rows, cols), 
           CSR(rows, cols) {}
 
+    // Writes GHI, DNI, CAL and CSR, or only CSR if clear_sky_only (a run without an image)
     void toFile(DateTime& timestamp, Geography& geo, Config& c,
-        const std::vector<std::pair<std::string, std::string>>& attributes = {}) {
+        const std::vector<std::pair<std::string, std::string>>& attributes = {},
+        bool clear_sky_only = false) {
 
         double seconds = timestamp.hour * 3600.0 +
             timestamp.minute * 60.0;
 
-        std::string variable_name = "GHI";
-        std::string out = c.path+c.out_global_path;
-        std::string fname = makeFilename(timestamp, variable_name, out);
+        auto write = [&](std::string variable_name, const std::string& directory, Matrix& box) {
+            std::string out = c.path + directory;
+            std::string fname = makeFilename(timestamp, variable_name, out);
+            writeToNetcdf(fname, geo, box, timestamp.year, timestamp.month, timestamp.day,
+                seconds, variable_name, attributes);
+        };
 
-        writeToNetcdf(fname, geo, GHI, timestamp.year, timestamp.month, timestamp.day,
-            seconds, variable_name, attributes);
-
-        variable_name = "DNI";
-        out = c.path+c.out_beam_path;
-        fname = makeFilename(timestamp, variable_name, out);
-        writeToNetcdf(fname, geo, DNI, timestamp.year, timestamp.month, timestamp.day,
-            seconds, variable_name, attributes);
-
-        variable_name = "CAL";
-        out = c.path+c.out_cal_path;
-        fname = makeFilename(timestamp, variable_name, out);
-        writeToNetcdf(fname, geo, CAL, timestamp.year, timestamp.month, timestamp.day,
-            seconds, variable_name, attributes);
-
-        variable_name = "CSR";
-        out = c.path+c.out_clear_path;
-        fname = makeFilename(timestamp, variable_name, out);
-        writeToNetcdf(fname, geo, CSR, timestamp.year, timestamp.month, timestamp.day,
-            seconds, variable_name, attributes);
-
-
-
+        if (!clear_sky_only) {
+            write("GHI", c.out_global_path, GHI);
+            write("DNI", c.out_beam_path, DNI);
+            write("CAL", c.out_cal_path, CAL);
+        }
+        write("CSR", c.out_clear_path, CSR);
     }
 
     // Could do overloads here instead, but not much point

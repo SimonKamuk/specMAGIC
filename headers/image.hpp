@@ -29,6 +29,9 @@ struct Image {
     // The actual image itself
     Matrix im;
 
+    // False without an image (navigationOnly): then only the clear sky is computed
+    bool has_pixels = false;
+
     // Should be called as part of constructor
     void set_timestamp(const DateTime& dt) {
         timestamp = dt;
@@ -97,9 +100,10 @@ struct Image {
         info = loadMetadata(channel, satellite, home);
 
         // Read the actual image
-        int status = parseImage(channel); 
+        int status = parseImage(channel);
 
         assert(status < 1 && "Failed to read in satellite image!");
+        has_pixels = true;
 
     }
 
@@ -113,28 +117,17 @@ struct Image {
 
         im = Matrix(ny, nx);
         std::copy(counts, counts + static_cast<long>(ny) * nx, im.data());
+        has_pixels = true;
         set_timestamp(start);
     }
 
-private:
-    // Image size, origin and angular sampling, from the size and resolution of the full disc
-    void setGrid(int nx, int ny, int resolution) {
+    // No image, only the satellite's navigation and a time: for the clear sky alone, which
+    // needs the satellite's longitude for the output grid and the pixels it can see
+    void navigationOnly(const std::string& satellite, const std::string& home, const DateTime& time) {
 
-        info.num_columns = static_cast<unsigned int>(nx);
-        info.num_lines = static_cast<unsigned int>(ny);
-        info.column_offset = nx / 2;
-        info.line_offset = ny / 2;
-        info.resolution = resolution;
-
-        auto it = info.angular_sampling.find(info.resolution);
-
-        if (it == info.angular_sampling.end()) {
-            throw std::runtime_error(
-                "No angular sampling configured for resolution " +
-                std::to_string(info.resolution) + " m");
-        }
-
-        info.angular_sampling_rad = it->second;
+        info = loadMetadata("", satellite, home);
+        has_pixels = false;
+        set_timestamp(time);
     }
 
     // Parses YYYYMMDDHHMM (seconds ignored if present)
@@ -162,6 +155,27 @@ private:
         dt.minute = to_uint(s.substr(10, 2));
 
         return dt.valid();
+    }
+
+private:
+    // Image size, origin and angular sampling, from the size and resolution of the full disc
+    void setGrid(int nx, int ny, int resolution) {
+
+        info.num_columns = static_cast<unsigned int>(nx);
+        info.num_lines = static_cast<unsigned int>(ny);
+        info.column_offset = nx / 2;
+        info.line_offset = ny / 2;
+        info.resolution = resolution;
+
+        auto it = info.angular_sampling.find(info.resolution);
+
+        if (it == info.angular_sampling.end()) {
+            throw std::runtime_error(
+                "No angular sampling configured for resolution " +
+                std::to_string(info.resolution) + " m");
+        }
+
+        info.angular_sampling_rad = it->second;
     }
 
     int parseImage(std::string channel) {
